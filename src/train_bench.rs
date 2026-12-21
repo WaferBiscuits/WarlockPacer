@@ -277,7 +277,7 @@ impl ConvFormer {
         let target = labels.reshape((batch, 1))?.broadcast_eq(&arange)?;
         let one_hot = target.to_dtype(DType::F32)?;
         let picked = (log_probs * one_hot)?.sum_all()?;
-        picked.affine(-1.0 / batch as f64, 0.0)
+        Ok(picked.affine(-1.0 / batch as f64, 0.0)?)
     }
 }
 
