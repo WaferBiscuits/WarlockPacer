@@ -4,10 +4,10 @@ use std::thread;
 use std::time::Instant;
 
 use anyhow::Result;
-use libriichi::agent::{Agent, BatchAgent, BatchifiedAgent, Tsumogiri};
-use libriichi::arena::{BatchGame, Index};
-use libriichi::mjai::EventExt;
-use libriichi::state::PlayerState;
+use riichi::agent::{Agent, BatchAgent, BatchifiedAgent, Tsumogiri};
+use riichi::arena::{BatchGame, Index};
+use riichi::mjai::EventExt;
+use riichi::state::PlayerState;
 
 pub const DEFAULT_KEY: u64 = 0xd5dfaa4cef265cd7;
 
@@ -161,8 +161,8 @@ pub fn run_riichi_bench(
     key: u64,
     sample_every: u64,
 ) -> Result<RiichiBenchReport> {
-    libriichi::algo::shanten::ensure_init();
-    libriichi::algo::agari::ensure_init();
+    riichi::algo::shanten::ensure_init();
+    riichi::algo::agari::ensure_init();
 
     let active_threads = threads.max(1).min(sets.max(1));
     let sets_per_thread = sets.div_ceil(active_threads);
