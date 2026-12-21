@@ -24,8 +24,11 @@ runs:
           git -C third_party/Mortal fetch -q origin '+refs/heads/*:refs/remotes/origin/*'
         fi
         git -C third_party/Mortal checkout -q "$commit"
-        sed -i 's|^pub use board::Board;|pub use board::Board;\npub use game::{BatchGame, Index};\npub use one_vs_three::OneVsThree;|' third_party/Mortal/libriichi/src/arena/mod.rs
+        sed -i 's|^pub use board::Board;|pub use board::Board;\npub use game::{BatchGame, Index};|' third_party/Mortal/libriichi/src/arena/mod.rs
+        sed -i 's|^use one_vs_three::OneVsThree;|pub use one_vs_three::OneVsThree;|' third_party/Mortal/libriichi/src/arena/mod.rs
         grep -q 'pub use one_vs_three::OneVsThree;' third_party/Mortal/libriichi/src/arena/mod.rs
+        grep -q 'pub use game::{BatchGame, Index};' third_party/Mortal/libriichi/src/arena/mod.rs
+        if grep -q '^use one_vs_three::OneVsThree;' third_party/Mortal/libriichi/src/arena/mod.rs; then exit 1; fi
         git -C third_party/Mortal rev-parse HEAD > third_party/vendor-commit.txt
         cat third_party/vendor-commit.txt
       shell: bash
