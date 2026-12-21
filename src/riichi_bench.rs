@@ -105,7 +105,7 @@ fn run_batch(
     }
 
     let slots = build_slots(game_count);
-    let mut agent = BatchifiedAgent::new(
+    let agent = BatchifiedAgent::new(
         |id| {
             Ok(TimedTsumogiri {
                 seat: Tsumogiri(id),

@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use candle_core::{D, DType, Device, Tensor, Var};
+use candle_nn::ops::{log_softmax, softmax};
 
 pub struct ModelShape {
     pub name: &'static str,
@@ -70,10 +71,10 @@ struct ConvFormer {
 }
 
 fn next_uniform(state: &mut u64) -> f32 {
-    state = state
+    *state = (*state)
         .wrapping_mul(6364136223846793005)
         .wrapping_add(1442695040888963407);
-    let value = (state >> 40) as f32 / (1u32 << 24) as f32;
+    let value = ((*state) >> 40) as f32 / (1u32 << 24) as f32;
     value * 2.0 - 1.0
 }
 
@@ -227,7 +228,7 @@ impl ConvFormer {
 
         let scale = 1.0 / (head_dim as f64).sqrt();
         let scores = q.matmul(&k.transpose(2, 3)?.contiguous()?)?.affine(scale, 0.0)?;
-        let weights = scores.softmax(D::Minus1)?;
+        let weights = softmax(&scores, D::Minus1)?;
         let context = weights
             .matmul(&v)?
             .transpose(1, 2)?
@@ -271,7 +272,7 @@ impl ConvFormer {
         let batch = logits.dim(0)?;
         let penalty = mask.affine(-1.0, 1.0)?.affine(-1e9, 0.0)?;
         let masked = logits.broadcast_add(&penalty)?;
-        let log_probs = masked.log_softmax(D::Minus1)?;
+        let log_probs = log_softmax(&masked, D::Minus1)?;
         let arange = Tensor::arange(0u32, slots as u32, dev)?.reshape((1, slots))?;
         let target = labels.reshape((batch, 1))?.broadcast_eq(&arange)?;
         let one_hot = target.to_dtype(DType::F32)?;
