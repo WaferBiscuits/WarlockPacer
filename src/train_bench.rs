@@ -90,7 +90,16 @@ fn make_var(shape: &[usize], fan_in: usize, rng: &mut u64, dev: &Device) -> Resu
 }
 
 fn project(x: &Tensor, weight: &Var) -> Result<Tensor> {
-    Ok(x.matmul(&weight.as_tensor().t()?)?)
+    let weight_tensor = weight.as_tensor();
+    let dims = x.dims();
+    let in_dim = *dims.last().ok_or_else(|| anyhow::anyhow!("empty tensor"))?;
+    let rows: usize = dims[..dims.len() - 1].iter().product();
+    let flat = x.reshape((rows, in_dim))?;
+    let out_dim = weight_tensor.dim(0)?;
+    let projected = flat.matmul(&weight_tensor.t()?)?;
+    let mut shape: Vec<usize> = dims[..dims.len() - 1].to_vec();
+    shape.push(out_dim);
+    Ok(projected.reshape(shape)?)
 }
 
 fn rms_norm(x: &Tensor, gain: &Var) -> Result<Tensor> {
@@ -204,7 +213,7 @@ impl ConvFormer {
         Ok(Tensor::cat(&[&global, &hidden], 1)?)
     }
 
-    fn attention(&self, x: &Tensor, block: &BlockParams, dev: &Device) -> Result<Tensor> {
+    fn attention(&self, x: &Tensor, block: &BlockParams, _dev: &Device) -> Result<Tensor> {
         let batch = x.dim(0)?;
         let tokens = x.dim(1)?;
         let d = self.shape.d_model;
