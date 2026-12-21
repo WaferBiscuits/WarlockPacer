@@ -20,9 +20,20 @@ jobs:
         with:
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
-      - run: uname -m && lscpu | head -n 30
+      - run: mkdir -p out && uname -a > out/uname.txt && lscpu > out/lscpu.txt && free -m > out/mem.txt && df -h > out/disk.txt
       - run: cargo test --locked --target x86_64-unknown-linux-gnu || cargo test --target x86_64-unknown-linux-gnu
       - run: cargo build --release --target x86_64-unknown-linux-gnu
-      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe
-      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c budget
-      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c ckpt-smoke
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out/hardware_info.json
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c budget > out/model_budget.json
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c ckpt-smoke > out/ckpt_smoke.json
+      - run: |
+          echo "### hardware (ci)" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat out/hardware_info.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hw-ci-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/
+          retention-days: 90

@@ -32,12 +32,17 @@ jobs:
         with:
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
+      - run: mkdir -p out && uname -a > out/uname.txt && lscpu > out/lscpu.txt && free -m > out/mem.txt && df -h > out/disk.txt
       - run: cargo build --release --target x86_64-unknown-linux-gnu
-      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out_eval_probe.json
-      - run: echo "eval_run=${{ inputs.run_id }} shard=${{ matrix.shard }} total=${{ inputs.shards }}" >> "$GITHUB_STEP_SUMMARY"
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out/hardware_info.json
+      - run: |
+          echo "### hardware (eval ${{ inputs.run_id }} shard ${{ matrix.shard }}/${{ inputs.shards }})" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat out/hardware_info.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: eval-${{ inputs.run_id }}-shard-${{ matrix.shard }}
-          path: out_eval_probe.json
-          retention-days: 30
+          name: hw-eval-${{ inputs.run_id }}-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/
+          retention-days: 90

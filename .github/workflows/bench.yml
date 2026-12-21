@@ -41,10 +41,10 @@ jobs:
         with:
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
-      - run: mkdir -p out
-      - run: uname -m > out/arch.txt && lscpu > out/lscpu.txt && df -h > out/disk.txt
+      - run: mkdir -p out && uname -a > out/uname.txt && lscpu > out/lscpu.txt && free -m > out/mem.txt && df -h > out/disk.txt
       - run: cargo build --release --target x86_64-unknown-linux-gnu
-      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out/cpu_probe.json
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out/hardware_info.json
+      - run: cp out/hardware_info.json out/cpu_probe.json
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c budget > out/model_budget.json
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c bench "${{ inputs.gemm_size }}" "${{ inputs.gemm_iters }}" > out/gemm_bench.json
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c bench-mt "${{ inputs.gemm_mt_size }}" "${{ inputs.gemm_mt_iters }}" 4 > out/gemm_mt_bench.json
@@ -70,9 +70,9 @@ jobs:
             "738e0d6e3c0ce9671629554ad39abd147d2ffbac676e80b194c83f2acc0fea20" > out/hf_mortal_fetch.json
           rm -f "$RUNNER_TEMP/mortal_582500.pth"
       - run: |
-          echo "### x86_64 bench" >> "$GITHUB_STEP_SUMMARY"
+          echo "### hardware & bench (x86_64)" >> "$GITHUB_STEP_SUMMARY"
           echo '```json' >> "$GITHUB_STEP_SUMMARY"
-          cat out/cpu_probe.json >> "$GITHUB_STEP_SUMMARY"
+          cat out/hardware_info.json >> "$GITHUB_STEP_SUMMARY"
           cat out/gemm_bench.json >> "$GITHUB_STEP_SUMMARY"
           cat out/gemm_mt_bench.json >> "$GITHUB_STEP_SUMMARY"
           cat out/ckpt_smoke.json >> "$GITHUB_STEP_SUMMARY"
@@ -82,6 +82,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: bench-x86_64-${{ github.run_id }}
+          name: bench-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
           path: out/
-          retention-days: 30
+          retention-days: 90
