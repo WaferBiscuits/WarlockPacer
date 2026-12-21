@@ -64,20 +64,6 @@ jobs:
       - run: RAYON_NUM_THREADS=4 ./target/x86_64-unknown-linux-gnu/release/jong4c train-bench s 512 5 40 > out/train_bench_s_512.json
       - run: RAYON_NUM_THREADS=4 ./target/x86_64-unknown-linux-gnu/release/jong4c train-bench m 256 5 40 > out/train_bench_m_256.json
       - run: RAYON_NUM_THREADS=1 ./target/x86_64-unknown-linux-gnu/release/jong4c train-bench s 1 1 40 > out/train_bench_s_1t.json
-      - name: Build MKL variant
-        continue-on-error: true
-        run: cargo build --release --features mkl --target-dir target-mkl --target x86_64-unknown-linux-gnu
-      - name: Train bench with MKL
-        if: always()
-        continue-on-error: true
-        run: |
-          MKL_BIN=target-mkl/x86_64-unknown-linux-gnu/release/jong4c
-          if [ -x "$MKL_BIN" ]; then
-            RAYON_NUM_THREADS=4 "$MKL_BIN" train-bench s 512 5 40 > out/train_bench_s_512_mkl.json
-            RAYON_NUM_THREADS=4 "$MKL_BIN" train-bench m 256 5 40 > out/train_bench_m_256_mkl.json
-          else
-            echo '{"mkl_build":"failed"}' > out/train_bench_s_512_mkl.json
-          fi
       - name: Verify live HF fetch
         if: inputs.test_hf_fetch
         run: |
@@ -110,8 +96,7 @@ jobs:
           cat out/train_bench_s_512.json >> "$GITHUB_STEP_SUMMARY"
           cat out/train_bench_m_256.json >> "$GITHUB_STEP_SUMMARY"
           cat out/train_bench_s_1t.json >> "$GITHUB_STEP_SUMMARY"
-          if [ -f out/train_bench_s_512_mkl.json ]; then cat out/train_bench_s_512_mkl.json >> "$GITHUB_STEP_SUMMARY"; fi
-          if [ -f out/train_bench_m_256_mkl.json ]; then cat out/train_bench_m_256_mkl.json >> "$GITHUB_STEP_SUMMARY"; fi
+
           cat out/ckpt_smoke.json >> "$GITHUB_STEP_SUMMARY"
           if [ -f out/hf_dataset_fetch.json ]; then cat out/hf_dataset_fetch.json >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f out/hf_mortal_fetch.json ]; then cat out/hf_mortal_fetch.json >> "$GITHUB_STEP_SUMMARY"; fi
