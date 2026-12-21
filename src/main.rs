@@ -181,7 +181,7 @@ mod tests {
             .expect("riichi bench failed");
         assert_eq!(report.hanchans, 8);
         assert_eq!(report.rank_counts.iter().sum::<u64>(), 32);
-        assert!(report.average_rank > 2.0 && report.average_rank < 3.0);
+        assert!((report.average_rank - 2.5).abs() < 1e-9);
         assert!(report.hanchan_per_second > 0.0);
     }
 }

@@ -124,15 +124,15 @@ fn run_batch(
     let mut rank_counts = [0u64; 4];
     let mut scores_total = 0i64;
     for result in &results {
-        for player in 0..4 {
-            let own = result.scores[player];
-            let better = result
-                .scores
-                .iter()
-                .filter(|other| **other > own)
-                .count();
-            rank_counts[better] += 1;
-            scores_total += own as i64;
+        let mut order: Vec<usize> = (0..4).collect();
+        order.sort_by(|left, right| {
+            result.scores[*right]
+                .cmp(&result.scores[*left])
+                .then(left.cmp(right))
+        });
+        for (rank_slot, player) in order.into_iter().enumerate() {
+            rank_counts[rank_slot] += 1;
+            scores_total += result.scores[player] as i64;
         }
     }
 
