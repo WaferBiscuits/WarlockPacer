@@ -11,6 +11,10 @@ candle-core = "0.9"
 candle-nn = "0.9"
 libriichi = { path = "third_party/Mortal/libriichi", default-features = false }
 
+[features]
+default = []
+mkl = ["candle-core/mkl"]
+
 [profile.release]
 opt-level = 3
 lto = "thin"
