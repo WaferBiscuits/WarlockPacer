@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "upstream_mortal": {
+    "repo": "https://github.com/Equim-chan/Mortal.git",
+    "commit": "0cff2b52982be5b1163aa9a62fb01f03ce91e0d2",
+    "license": "AGPL-3.0-or-later",
+    "crate_path": "libriichi"
+  },
+  "hf_dataset": {
+    "repo_id": "hhim8826/tenhou-houou-mjai",
+    "repo_type": "dataset",
+    "revision": "main",
+    "format": "parquet",
+    "storage_policy": "runtime_temp_only"
+  },
+  "hf_mortal_weights": {
+    "repo_id": "Yuchen1457/mortal-582500",
+    "repo_type": "model",
+    "revision": "main",
+    "license": "AGPL-3.0-or-later",
+    "storage_policy": "runtime_temp_only"
+  },
+  "hf_checkpoint_store": {
+    "repo_id_env": "HF_CKPT_REPO",
+    "token_env": "HF_TOKEN",
+    "storage_policy": "private_rolling_latest_prev"
+  }
+}

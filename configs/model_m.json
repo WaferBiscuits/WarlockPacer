@@ -1,0 +1,15 @@
+{
+  "name": "Jong4C-M-4M",
+  "obs_version": "v1",
+  "planes": 56,
+  "scalars": 29,
+  "tile_tokens": 34,
+  "global_tokens": 1,
+  "d_model": 208,
+  "layers": 8,
+  "heads": 7,
+  "ffn_ratio": 2.67,
+  "action_slots": 37,
+  "extra_slots": 9,
+  "value_hidden": 64
+}

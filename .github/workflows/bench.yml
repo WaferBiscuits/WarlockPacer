@@ -1,0 +1,57 @@
+name: bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      gemm_size:
+        description: square matrix size
+        required: false
+        default: "256"
+      gemm_iters:
+        description: benchmark iterations
+        required: false
+        default: "8"
+      run_arm64:
+        description: also benchmark ubuntu-24.04-arm
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    if: vars.TRAINING_ENABLED != 'false'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ inputs.run_arm64 && fromJSON('["ubuntu-24.04","ubuntu-24.04-arm"]') || fromJSON('["ubuntu-24.04"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: mkdir -p out
+      - run: uname -m > out/arch.txt && lscpu > out/lscpu.txt && df -h > out/disk.txt
+      - run: cargo build --release
+      - run: ./target/release/jong4c probe > out/cpu_probe.json
+      - run: ./target/release/jong4c budget > out/model_budget.json
+      - run: ./target/release/jong4c bench "${{ inputs.gemm_size }}" "${{ inputs.gemm_iters }}" > out/gemm_bench.json
+      - run: ./target/release/jong4c ckpt-smoke "$RUNNER_TEMP/jong4c_smoke.ckpt" > out/ckpt_smoke.json
+      - run: |
+          echo "### ${{ matrix.os }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat out/cpu_probe.json >> "$GITHUB_STEP_SUMMARY"
+          cat out/gemm_bench.json >> "$GITHUB_STEP_SUMMARY"
+          cat out/ckpt_smoke.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ matrix.os }}-${{ github.run_id }}
+          path: out/
+          retention-days: 30
