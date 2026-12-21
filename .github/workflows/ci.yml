@@ -28,11 +28,13 @@ jobs:
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c budget > out/model_budget.json
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c ckpt-smoke > out/ckpt_smoke.json
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c riichi-bench 4 1 0xd5dfaa4cef265cd7 8 > out/riichi_bench.json
+      - run: RAYON_NUM_THREADS=4 ./target/x86_64-unknown-linux-gnu/release/jong4c train-bench s 32 2 5 > out/train_bench_smoke.json
       - run: |
           echo "### hardware (ci)" >> "$GITHUB_STEP_SUMMARY"
           echo '```json' >> "$GITHUB_STEP_SUMMARY"
           cat out/hardware_info.json >> "$GITHUB_STEP_SUMMARY"
           cat out/riichi_bench.json >> "$GITHUB_STEP_SUMMARY"
+          cat out/train_bench_smoke.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()

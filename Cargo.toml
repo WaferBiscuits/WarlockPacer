@@ -7,6 +7,7 @@ license = "AGPL-3.0-or-later"
 [dependencies]
 anyhow = "1"
 ndarray = "0.16"
+candle-core = "0.9"
 libriichi = { path = "third_party/Mortal/libriichi", default-features = false }
 
 [profile.release]

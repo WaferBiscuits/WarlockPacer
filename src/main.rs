@@ -5,6 +5,7 @@ mod cpu_probe;
 mod hf_fetch;
 mod riichi_bench;
 mod sha256;
+mod train_bench;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -78,6 +79,31 @@ fn run() -> Result<(), String> {
             let report = riichi_bench::run_riichi_bench(sets, threads, key, sample_every)
                 .map_err(|e| format!("riichi bench failed: {:#}", e))?;
             println!("{}", riichi_bench::report_to_json(&report));
+            Ok(())
+        }
+        "train-bench" => {
+            let which = args.next().unwrap_or_else(|| "s".to_string());
+            let batch = args
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(256);
+            let steps = args
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(3);
+            let latency_samples = args
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(30);
+            let shape = match which.as_str() {
+                "s" | "2m" | "s-2m" => train_bench::shape_s_2m(56, 29),
+                "m" | "4m" | "m-4m" => train_bench::shape_m_4m(56, 29),
+                "v4s" => train_bench::shape_s_2m(1012, 29),
+                other => return Err(format!("unknown model: {}", other)),
+            };
+            let report = train_bench::run_train_bench(shape, batch, steps, latency_samples)
+                .map_err(|e| format!("train bench failed: {:#}", e))?;
+            println!("{}", train_bench::report_to_json(&report));
             Ok(())
         }
         "fetch-check" => {

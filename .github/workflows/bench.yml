@@ -60,6 +60,10 @@ jobs:
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c ckpt-smoke "$RUNNER_TEMP/jong4c_smoke.ckpt" > out/ckpt_smoke.json
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c riichi-bench "${{ inputs.riichi_sets }}" 1 0xd5dfaa4cef265cd7 "${{ inputs.riichi_sample_every }}" > out/riichi_bench_1t.json
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c riichi-bench "${{ inputs.riichi_sets }}" 4 0xd5dfaa4cef265cd7 "${{ inputs.riichi_sample_every }}" > out/riichi_bench_4t.json
+      - run: RAYON_NUM_THREADS=4 ./target/x86_64-unknown-linux-gnu/release/jong4c train-bench s 256 5 40 > out/train_bench_s_256.json
+      - run: RAYON_NUM_THREADS=4 ./target/x86_64-unknown-linux-gnu/release/jong4c train-bench s 512 5 40 > out/train_bench_s_512.json
+      - run: RAYON_NUM_THREADS=4 ./target/x86_64-unknown-linux-gnu/release/jong4c train-bench m 256 5 40 > out/train_bench_m_256.json
+      - run: RAYON_NUM_THREADS=1 ./target/x86_64-unknown-linux-gnu/release/jong4c train-bench s 1 1 40 > out/train_bench_s_1t.json
       - name: Verify live HF fetch
         if: inputs.test_hf_fetch
         run: |
@@ -88,6 +92,10 @@ jobs:
           cat out/gemm_mt_bench.json >> "$GITHUB_STEP_SUMMARY"
           cat out/riichi_bench_1t.json >> "$GITHUB_STEP_SUMMARY"
           cat out/riichi_bench_4t.json >> "$GITHUB_STEP_SUMMARY"
+          cat out/train_bench_s_256.json >> "$GITHUB_STEP_SUMMARY"
+          cat out/train_bench_s_512.json >> "$GITHUB_STEP_SUMMARY"
+          cat out/train_bench_m_256.json >> "$GITHUB_STEP_SUMMARY"
+          cat out/train_bench_s_1t.json >> "$GITHUB_STEP_SUMMARY"
           cat out/ckpt_smoke.json >> "$GITHUB_STEP_SUMMARY"
           if [ -f out/hf_dataset_fetch.json ]; then cat out/hf_dataset_fetch.json >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f out/hf_mortal_fetch.json ]; then cat out/hf_mortal_fetch.json >> "$GITHUB_STEP_SUMMARY"; fi
