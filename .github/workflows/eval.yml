@@ -1,0 +1,43 @@
+name: eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: evaluation id
+        required: true
+      shards:
+        description: number of seed shards
+        required: false
+        default: "4"
+
+permissions:
+  contents: read
+
+jobs:
+  eval:
+    if: vars.TRAINING_ENABLED != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --target x86_64-unknown-linux-gnu
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out_eval_probe.json
+      - run: echo "eval_run=${{ inputs.run_id }} shard=${{ matrix.shard }} total=${{ inputs.shards }}" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-${{ inputs.run_id }}-shard-${{ matrix.shard }}
+          path: out_eval_probe.json
+          retention-days: 30

@@ -4,15 +4,23 @@ on:
   workflow_dispatch:
     inputs:
       gemm_size:
-        description: square matrix size
+        description: single-thread GEMM size
         required: false
         default: "256"
       gemm_iters:
-        description: benchmark iterations
+        description: single-thread GEMM iterations
         required: false
         default: "8"
-      run_arm64:
-        description: also benchmark ubuntu-24.04-arm
+      gemm_mt_size:
+        description: multi-thread GEMM size
+        required: false
+        default: "512"
+      gemm_mt_iters:
+        description: multi-thread GEMM iterations
+        required: false
+        default: "4"
+      test_hf_fetch:
+        description: download and verify 1 HF shard and mortal weights
         type: boolean
         required: false
         default: true
@@ -23,35 +31,57 @@ permissions:
 jobs:
   bench:
     if: vars.TRAINING_ENABLED != 'false'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ inputs.run_arm64 && fromJSON('["ubuntu-24.04","ubuntu-24.04-arm"]') || fromJSON('["ubuntu-24.04"]') }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
       - run: mkdir -p out
       - run: uname -m > out/arch.txt && lscpu > out/lscpu.txt && df -h > out/disk.txt
-      - run: cargo build --release
-      - run: ./target/release/jong4c probe > out/cpu_probe.json
-      - run: ./target/release/jong4c budget > out/model_budget.json
-      - run: ./target/release/jong4c bench "${{ inputs.gemm_size }}" "${{ inputs.gemm_iters }}" > out/gemm_bench.json
-      - run: ./target/release/jong4c ckpt-smoke "$RUNNER_TEMP/jong4c_smoke.ckpt" > out/ckpt_smoke.json
+      - run: cargo build --release --target x86_64-unknown-linux-gnu
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out/cpu_probe.json
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c budget > out/model_budget.json
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c bench "${{ inputs.gemm_size }}" "${{ inputs.gemm_iters }}" > out/gemm_bench.json
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c bench-mt "${{ inputs.gemm_mt_size }}" "${{ inputs.gemm_mt_iters }}" 4 > out/gemm_mt_bench.json
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c ckpt-smoke "$RUNNER_TEMP/jong4c_smoke.ckpt" > out/ckpt_smoke.json
+      - name: Verify live HF fetch
+        if: inputs.test_hf_fetch
+        run: |
+          DATASET_REV="f9a5a0dca2ce4a09d73749582694803c96b04b04"
+          SHARD_PATH="data/tenhou-00000.parquet"
+          SHARD_URL="https://huggingface.co/datasets/hhim8826/tenhou-houou-mjai/resolve/${DATASET_REV}/${SHARD_PATH}"
+          ./target/x86_64-unknown-linux-gnu/release/jong4c fetch-check \
+            "$SHARD_URL" \
+            "$RUNNER_TEMP/tenhou-00000.parquet" \
+            296779243 \
+            "fdaaac624da4f8d79d89a447b8c204757d7d04a903c22d16993bf27ba7c54cfe" > out/hf_dataset_fetch.json
+          rm -f "$RUNNER_TEMP/tenhou-00000.parquet"
+          MODEL_REV="7386c9f5c751a3ea75efea99737cef5a5ef950f1"
+          MODEL_URL="https://huggingface.co/Yuchen1457/mortal-582500/resolve/${MODEL_REV}/mortal_582500.pth"
+          ./target/x86_64-unknown-linux-gnu/release/jong4c fetch-check \
+            "$MODEL_URL" \
+            "$RUNNER_TEMP/mortal_582500.pth" \
+            130786031 \
+            "738e0d6e3c0ce9671629554ad39abd147d2ffbac676e80b194c83f2acc0fea20" > out/hf_mortal_fetch.json
+          rm -f "$RUNNER_TEMP/mortal_582500.pth"
       - run: |
-          echo "### ${{ matrix.os }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "### x86_64 bench" >> "$GITHUB_STEP_SUMMARY"
           echo '```json' >> "$GITHUB_STEP_SUMMARY"
           cat out/cpu_probe.json >> "$GITHUB_STEP_SUMMARY"
           cat out/gemm_bench.json >> "$GITHUB_STEP_SUMMARY"
+          cat out/gemm_mt_bench.json >> "$GITHUB_STEP_SUMMARY"
           cat out/ckpt_smoke.json >> "$GITHUB_STEP_SUMMARY"
+          if [ -f out/hf_dataset_fetch.json ]; then cat out/hf_dataset_fetch.json >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ -f out/hf_mortal_fetch.json ]; then cat out/hf_mortal_fetch.json >> "$GITHUB_STEP_SUMMARY"; fi
           echo '```' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: bench-${{ matrix.os }}-${{ github.run_id }}
+          name: bench-x86_64-${{ github.run_id }}
           path: out/
           retention-days: 30

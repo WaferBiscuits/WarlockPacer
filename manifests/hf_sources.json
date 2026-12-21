@@ -1,5 +1,7 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
+  "target_arch": "x86_64",
+  "target_baseline": "x86-64-v3",
   "upstream_mortal": {
     "repo": "https://github.com/Equim-chan/Mortal.git",
     "commit": "0cff2b52982be5b1163aa9a62fb01f03ce91e0d2",
@@ -9,14 +11,46 @@
   "hf_dataset": {
     "repo_id": "hhim8826/tenhou-houou-mjai",
     "repo_type": "dataset",
-    "revision": "main",
+    "revision": "f9a5a0dca2ce4a09d73749582694803c96b04b04",
     "format": "parquet",
-    "storage_policy": "runtime_temp_only"
+    "total_bytes": 6751867634,
+    "shard_count": 24,
+    "storage_policy": "runtime_temp_only",
+    "shards": [
+      {"path": "data/tenhou-00000.parquet", "size": 296779243, "sha256": "fdaaac624da4f8d79d89a447b8c204757d7d04a903c22d16993bf27ba7c54cfe"},
+      {"path": "data/tenhou-00001.parquet", "size": 296344524, "sha256": "2a229413dd1af25b2f2b80f419d111e7da07ff59c82b3e182a92205a5f52962e"},
+      {"path": "data/tenhou-00002.parquet", "size": 295994700, "sha256": "0831d7c04179a69ec8cfd0350c2ab2b731421ab2f1cdd623929d155bea41b69e"},
+      {"path": "data/tenhou-00003.parquet", "size": 295437742, "sha256": "da1cc5d531112fae6c95b8fa8a1e50270bcd84da78fb900152108b756e8b83a2"},
+      {"path": "data/tenhou-00004.parquet", "size": 295590470, "sha256": "e5585d3de2cc21b6c2aa3dda0b1ec839ec4e49cebca5b10eb2f7a3b3fb062614"},
+      {"path": "data/tenhou-00005.parquet", "size": 294936717, "sha256": "b5c78e9dd3d6b193781c01d35dfe7486c37e917d2e8f60a2f52fdc98ab0e7ee5"},
+      {"path": "data/tenhou-00006.parquet", "size": 295247362, "sha256": "49de9ebd9108da72663b7e3222fed095d27cd895b271969294b64705e00ca34d"},
+      {"path": "data/tenhou-00007.parquet", "size": 295152990, "sha256": "9924c88c34e2433aa10f8f0f224ef0b6582afeceae43e7db51d521c972289581"},
+      {"path": "data/tenhou-00008.parquet", "size": 293970499, "sha256": "bb13a1886a54ad43d8c34a7b50c145c22fba5b6f3d9c98784836a0d58be09dc0"},
+      {"path": "data/tenhou-00009.parquet", "size": 294979306, "sha256": "3f07d66f51a056264035d295b96e145b3c3f7e36444e97767c6a9d9d632aa11a"},
+      {"path": "data/tenhou-00010.parquet", "size": 295015007, "sha256": "138ad2bd2d416d7526d8c56bd052c8a98d8653ca473077ac5dfd821669dce843"},
+      {"path": "data/tenhou-00011.parquet", "size": 295750035, "sha256": "460f272b447696a132173555064c64becaa31fd2d138ac54c6172eef4e8a63af"},
+      {"path": "data/tenhou-00012.parquet", "size": 294946704, "sha256": "1d51610fb7fad2906b807635255a0afef42c8d57026f38d48c4b3a548411359e"},
+      {"path": "data/tenhou-00013.parquet", "size": 295002217, "sha256": "0685096c5cdcb3b06167b5a0a6a17c004c535be52624979b905e523d74ca2745"},
+      {"path": "data/tenhou-00014.parquet", "size": 294372546, "sha256": "a113a59d450a794b751fdfc92cdeeb202fb9f0eab46eff76ee225c819aba62bb"},
+      {"path": "data/tenhou-00015.parquet", "size": 255342694, "sha256": "98c8efa93eb08851c34cc07f08a4dac35749e84acb8681b7e51c2e319c37f8f5"},
+      {"path": "data/tenhou-new-00000.parquet", "size": 305921323, "sha256": "f3410d57e5b27bd471cb1fbfc42a61c2cbdd968ab756cd94d211464fb946644a"},
+      {"path": "data/tenhou-new-00001.parquet", "size": 166908151, "sha256": "8ead6ad8aa2a4a81927ca8d02f9209a1ce46fdaab800721435235393e57c67b2"},
+      {"path": "data/tenhou-release-00000.parquet", "size": 306360051, "sha256": "1b12f1566fa3c3131c908d4e7426479ca354bae9ea3669556520cfb425dddb61"},
+      {"path": "data/tenhou-release-00001.parquet", "size": 304902752, "sha256": "8fdceff4c5a5ec3becfa290860d2003742b7405e8c3b0d85d99790be55711cad"},
+      {"path": "data/tenhou-release-00002.parquet", "size": 304506322, "sha256": "d8878449d0f1a326d7c3e7c5d504b729b498a5c3b63a2a330b54525a4db535e2"},
+      {"path": "data/tenhou-release-00003.parquet", "size": 304757858, "sha256": "bb77969a7303fcd28787da092caedb77f3c62e19be18916904cbe0f2bf3aed39"},
+      {"path": "data/tenhou-release-00004.parquet", "size": 304613186, "sha256": "f320f6e60a30a5eac290dca9f24741154a84657e577c81b1a4a341d357e32c31"},
+      {"path": "data/tenhou-release-00005.parquet", "size": 69035235, "sha256": "4bc9f499de8b154948c7510234f16e89ff46eaba801a3a4d957b230a6868406f"}
+    ]
   },
   "hf_mortal_weights": {
     "repo_id": "Yuchen1457/mortal-582500",
     "repo_type": "model",
-    "revision": "main",
+    "revision": "7386c9f5c751a3ea75efea99737cef5a5ef950f1",
+    "file": "mortal_582500.pth",
+    "size": 130786031,
+    "sha256": "738e0d6e3c0ce9671629554ad39abd147d2ffbac676e80b194c83f2acc0fea20",
+    "manifest_file": "model-manifest.json",
     "license": "AGPL-3.0-or-later",
     "storage_policy": "runtime_temp_only"
   },

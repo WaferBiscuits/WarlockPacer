@@ -18,7 +18,7 @@ fn read_cpuinfo() -> String {
 fn parse_cpu_model(info: &str) -> String {
     for line in info.lines() {
         let lower = line.to_ascii_lowercase();
-        if lower.starts_with("model name") || lower.starts_with("hardware") {
+        if lower.starts_with("model name") {
             if let Some((_, value)) = line.split_once(':') {
                 let trimmed = value.trim();
                 if !trimmed.is_empty() {
@@ -33,35 +33,26 @@ fn parse_cpu_model(info: &str) -> String {
 fn detect_flags(info: &str) -> Vec<String> {
     let mut found = Vec::new();
     let lower = info.to_ascii_lowercase();
-    let candidates: &[&str] = if cfg!(target_arch = "x86_64") {
-        &[
-            "avx2",
-            "fma",
-            "bmi2",
-            "avx512f",
-            "avx512bw",
-            "avx512vl",
-            "avx512_vnni",
-            "avx512_bf16",
-            "amx_bf16",
-            "amx_int8",
-        ]
-    } else if cfg!(target_arch = "aarch64") {
-        &["asimd", "neon", "dotprod", "i8mm", "bf16", "sve", "fp16"]
-    } else {
-        &[]
-    };
+    let candidates = [
+        "avx2",
+        "fma",
+        "bmi2",
+        "avx512f",
+        "avx512bw",
+        "avx512vl",
+        "avx512_vnni",
+        "avx512_bf16",
+        "amx_bf16",
+        "amx_int8",
+    ];
     let tokens: Vec<&str> = lower
         .lines()
-        .filter(|line| {
-            let l = line.trim_start();
-            l.starts_with("flags") || l.starts_with("features")
-        })
+        .filter(|line| line.trim_start().starts_with("flags"))
         .flat_map(|line| line.split_whitespace())
         .collect();
     for name in candidates {
-        if tokens.contains(name) {
-            found.push((*name).to_string());
+        if tokens.contains(&name) {
+            found.push(name.to_string());
         }
     }
     found
@@ -69,20 +60,10 @@ fn detect_flags(info: &str) -> Vec<String> {
 
 fn choose_precision(flags: &[String]) -> String {
     let has = |name: &str| flags.iter().any(|f| f == name);
-    if has("amx_bf16") || has("avx512_bf16") || has("bf16") {
+    if has("amx_bf16") || has("avx512_bf16") {
         "bf16_candidate".to_string()
     } else {
         "fp32".to_string()
-    }
-}
-
-fn choose_baseline() -> String {
-    if cfg!(target_arch = "x86_64") {
-        "x86-64-v3".to_string()
-    } else if cfg!(target_arch = "aarch64") {
-        "aarch64-generic".to_string()
-    } else {
-        "generic".to_string()
     }
 }
 
@@ -100,7 +81,7 @@ pub fn probe_cpu() -> CpuReport {
         model: parse_cpu_model(&info),
         flags,
         recommended_precision,
-        recommended_target_baseline: choose_baseline(),
+        recommended_target_baseline: "x86-64-v3".to_string(),
     }
 }
 

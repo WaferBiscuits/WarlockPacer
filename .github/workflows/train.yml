@@ -1,0 +1,49 @@
+name: train
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: experiment id
+        required: true
+      config:
+        description: model config path
+        required: false
+        default: configs/model_s.json
+      wall_minutes:
+        description: internal wall clock budget
+        required: false
+        default: "320"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: train-${{ inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  train:
+    if: vars.TRAINING_ENABLED != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - run: mkdir -p out
+      - run: cargo build --release --target x86_64-unknown-linux-gnu
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out/cpu_probe.json
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c budget > out/model_budget.json
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c ckpt-smoke "$RUNNER_TEMP/jong4c_smoke.ckpt" > out/ckpt_smoke.json
+      - run: echo "run_id=${{ inputs.run_id }} config=${{ inputs.config }} wall_minutes=${{ inputs.wall_minutes }}" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: train-${{ inputs.run_id }}-${{ github.run_id }}
+          path: out/
+          retention-days: 30
