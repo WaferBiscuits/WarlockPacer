@@ -71,13 +71,12 @@ struct BatchOutcome {
     scores_total: i64,
 }
 
-fn seat_indexes() -> [[Index; 4]; 1] {
-    [[
-        Index { agent_idx: 0, player_id_idx: 0 },
-        Index { agent_idx: 0, player_id_idx: 1 },
-        Index { agent_idx: 0, player_id_idx: 2 },
-        Index { agent_idx: 0, player_id_idx: 3 },
-    ]]
+fn build_slots(game_count: u64) -> Vec<u8> {
+    let mut slots = Vec::with_capacity((game_count * 4) as usize);
+    for slot in 0..game_count * 4 {
+        slots.push((slot % 4) as u8);
+    }
+    slots
 }
 
 fn run_batch(
@@ -87,17 +86,25 @@ fn run_batch(
     sample_every: u64,
     stats: Arc<ProbeStats>,
 ) -> Result<BatchOutcome> {
-    let per_set = seat_indexes();
-    let mut seeds: Vec<(u64, u64)> = Vec::with_capacity((set_count * 4) as usize);
-    let mut indexes: Vec<[Index; 4]> = Vec::with_capacity((set_count * 4) as usize);
+    let game_count = set_count * 4;
+    let mut seeds: Vec<(u64, u64)> = Vec::with_capacity(game_count as usize);
+    let mut indexes: Vec<[Index; 4]> = Vec::with_capacity(game_count as usize);
+    let mut game_slot = 0usize;
     for offset in 0..set_count {
-        for split in 0..4u64 {
-            let seed = (set_start + offset, key);
-            seeds.push(seed);
-            indexes.push(per_set[(split as usize) % per_set.len()]);
+        for _split in 0..4u64 {
+            seeds.push((set_start + offset, key));
+            let base = game_slot * 4;
+            indexes.push([
+                Index { agent_idx: 0, player_id_idx: base },
+                Index { agent_idx: 0, player_id_idx: base + 1 },
+                Index { agent_idx: 0, player_id_idx: base + 2 },
+                Index { agent_idx: 0, player_id_idx: base + 3 },
+            ]);
+            game_slot += 1;
         }
     }
 
+    let slots = build_slots(game_count);
     let mut agent = BatchifiedAgent::new(
         |id| {
             Ok(TimedTsumogiri {
@@ -107,7 +114,7 @@ fn run_batch(
                 stats: Arc::clone(&stats),
             })
         },
-        &[0, 1, 2, 3],
+        &slots,
     )?;
     let agents: &mut [Box<dyn BatchAgent>] = &mut [Box::new(agent)];
 
