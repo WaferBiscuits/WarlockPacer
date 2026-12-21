@@ -1,0 +1,31 @@
+name: vendor-libriichi
+description: Clone pinned Mortal, apply arena re-export patch, install python3-dev
+
+inputs:
+  commit:
+    description: pinned Mortal commit
+    required: false
+    default: 0cff2b52982be5b1163aa9a62fb01f03ce91e0d2
+
+runs:
+  using: composite
+  steps:
+    - run: sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-dev
+      shell: bash
+    - run: |
+        set -euo pipefail
+        commit="${{ inputs.commit }}"
+        mkdir -p third_party
+        if [ ! -d third_party/Mortal/.git ]; then
+          git init -q third_party/Mortal
+          git -C third_party/Mortal remote add origin https://github.com/Equim-chan/Mortal.git
+        fi
+        if ! git -C third_party/Mortal fetch -q --depth 1 origin "$commit"; then
+          git -C third_party/Mortal fetch -q origin '+refs/heads/*:refs/remotes/origin/*'
+        fi
+        git -C third_party/Mortal checkout -q "$commit"
+        sed -i 's|^pub use board::Board;|pub use board::Board;\npub use game::{BatchGame, Index};\npub use one_vs_three::OneVsThree;|' third_party/Mortal/libriichi/src/arena/mod.rs
+        grep -q 'pub use one_vs_three::OneVsThree;' third_party/Mortal/libriichi/src/arena/mod.rs
+        git -C third_party/Mortal rev-parse HEAD > third_party/vendor-commit.txt
+        cat third_party/vendor-commit.txt
+      shell: bash

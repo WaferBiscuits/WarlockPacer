@@ -2,6 +2,7 @@
 /Cargo.lock
 /.env
 /.ghenv
+/third_party
 *.pt
 *.pth
 *.onnx

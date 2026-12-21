@@ -11,25 +11,28 @@ permissions:
 jobs:
   rust-check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: ./.github/actions/vendor-libriichi
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
       - run: mkdir -p out && uname -a > out/uname.txt && lscpu > out/lscpu.txt && free -m > out/mem.txt && df -h > out/disk.txt
-      - run: cargo test --locked --target x86_64-unknown-linux-gnu || cargo test --target x86_64-unknown-linux-gnu
+      - run: cargo test --target x86_64-unknown-linux-gnu
       - run: cargo build --release --target x86_64-unknown-linux-gnu
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out/hardware_info.json
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c budget > out/model_budget.json
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c ckpt-smoke > out/ckpt_smoke.json
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c riichi-bench 4 1 0xd5dfaa4cef265cd7 8 > out/riichi_bench.json
       - run: |
           echo "### hardware (ci)" >> "$GITHUB_STEP_SUMMARY"
           echo '```json' >> "$GITHUB_STEP_SUMMARY"
           cat out/hardware_info.json >> "$GITHUB_STEP_SUMMARY"
+          cat out/riichi_bench.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()

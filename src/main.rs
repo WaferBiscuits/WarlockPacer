@@ -3,6 +3,7 @@ mod budget;
 mod ckpt;
 mod cpu_probe;
 mod hf_fetch;
+mod riichi_bench;
 mod sha256;
 
 use std::path::PathBuf;
@@ -49,6 +50,34 @@ fn run() -> Result<(), String> {
                 .unwrap_or(4);
             let result = bench::run_gemm_bench_mt(size, iters, threads);
             println!("{}", bench::bench_result_json(&result));
+            Ok(())
+        }
+        "riichi-bench" => {
+            let sets = args
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(20);
+            let threads = args
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1);
+            let key = args
+                .next()
+                .map(|s| {
+                    let trimmed = s.trim_start_matches("0x");
+                    u64::from_str_radix(trimmed, 16)
+                        .or_else(|_| s.parse::<u64>())
+                        .map_err(|e| format!("invalid seed key: {}", e))
+                })
+                .transpose()?
+                .unwrap_or(riichi_bench::DEFAULT_KEY);
+            let sample_every = args
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(16);
+            let report = riichi_bench::run_riichi_bench(sets, threads, key, sample_every)
+                .map_err(|e| format!("riichi bench failed: {:#}", e))?;
+            println!("{}", riichi_bench::report_to_json(&report));
             Ok(())
         }
         "fetch-check" => {
@@ -144,5 +173,15 @@ mod tests {
             sha256::sha256_bytes(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn riichi_self_play_is_symmetric_around_two_point_five() {
+        let report = riichi_bench::run_riichi_bench(2, 1, riichi_bench::DEFAULT_KEY, 0)
+            .expect("riichi bench failed");
+        assert_eq!(report.hanchans, 8);
+        assert_eq!(report.rank_counts.iter().sum::<u64>(), 32);
+        assert!(report.average_rank > 2.0 && report.average_rank < 3.0);
+        assert!(report.hanchan_per_second > 0.0);
     }
 }

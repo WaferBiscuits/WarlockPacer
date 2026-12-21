@@ -19,6 +19,14 @@ on:
         description: multi-thread GEMM iterations
         required: false
         default: "4"
+      riichi_sets:
+        description: 1v3 duplicate sets per throughput run
+        required: false
+        default: "20"
+      riichi_sample_every:
+        description: encode_obs sampling stride
+        required: false
+        default: "16"
       test_hf_fetch:
         description: download and verify 1 HF shard and mortal weights
         type: boolean
@@ -32,16 +40,17 @@ jobs:
   bench:
     if: vars.TRAINING_ENABLED != 'false'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: ./.github/actions/vendor-libriichi
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
-      - run: mkdir -p out && uname -a > out/uname.txt && lscpu > out/lscpu.txt && free -m > out/mem.txt && df -h > out/disk.txt
+      - run: mkdir -p out && uname -a > out/uname.txt && lscpu > out/lscpu.txt && free -m > out/mem.txt && df -h > out/disk.txt && cat third_party/vendor-commit.txt > out/vendor_commit.txt
       - run: cargo build --release --target x86_64-unknown-linux-gnu
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out/hardware_info.json
       - run: cp out/hardware_info.json out/cpu_probe.json
@@ -49,6 +58,8 @@ jobs:
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c bench "${{ inputs.gemm_size }}" "${{ inputs.gemm_iters }}" > out/gemm_bench.json
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c bench-mt "${{ inputs.gemm_mt_size }}" "${{ inputs.gemm_mt_iters }}" 4 > out/gemm_mt_bench.json
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c ckpt-smoke "$RUNNER_TEMP/jong4c_smoke.ckpt" > out/ckpt_smoke.json
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c riichi-bench "${{ inputs.riichi_sets }}" 1 0xd5dfaa4cef265cd7 "${{ inputs.riichi_sample_every }}" > out/riichi_bench_1t.json
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c riichi-bench "${{ inputs.riichi_sets }}" 4 0xd5dfaa4cef265cd7 "${{ inputs.riichi_sample_every }}" > out/riichi_bench_4t.json
       - name: Verify live HF fetch
         if: inputs.test_hf_fetch
         run: |
@@ -75,6 +86,8 @@ jobs:
           cat out/hardware_info.json >> "$GITHUB_STEP_SUMMARY"
           cat out/gemm_bench.json >> "$GITHUB_STEP_SUMMARY"
           cat out/gemm_mt_bench.json >> "$GITHUB_STEP_SUMMARY"
+          cat out/riichi_bench_1t.json >> "$GITHUB_STEP_SUMMARY"
+          cat out/riichi_bench_4t.json >> "$GITHUB_STEP_SUMMARY"
           cat out/ckpt_smoke.json >> "$GITHUB_STEP_SUMMARY"
           if [ -f out/hf_dataset_fetch.json ]; then cat out/hf_dataset_fetch.json >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f out/hf_mortal_fetch.json ]; then cat out/hf_mortal_fetch.json >> "$GITHUB_STEP_SUMMARY"; fi

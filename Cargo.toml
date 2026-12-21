@@ -4,6 +4,11 @@ version = "0.2.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 
+[dependencies]
+anyhow = "1"
+ndarray = "0.16"
+libriichi = { path = "third_party/Mortal/libriichi", default-features = false }
+
 [profile.release]
 opt-level = 3
 lto = "thin"
