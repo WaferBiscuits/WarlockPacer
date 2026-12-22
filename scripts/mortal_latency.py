@@ -38,11 +38,7 @@ def main():
     )
     conv_channels = int(conv_weights[stem_key].shape[0])
     in_channels = int(conv_weights[stem_key].shape[1])
-    num_blocks = sum(
-        1
-        for value in conv_weights.values()
-        if int(value.shape[0]) == conv_channels and int(value.shape[1]) == conv_channels
-    )
+    num_blocks = sum(1 for key in mortal_sd if key.endswith(".res_unit.0.weight"))
 
     brain = Brain(
         conv_channels=conv_channels, num_blocks=num_blocks, is_oracle=False, version=4
