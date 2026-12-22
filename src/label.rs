@@ -176,6 +176,13 @@ fn label_game(
 
     for event in events {
         if let Some(actor) = event.actor() {
+            let compact_mask = seats[usize::from(actor)].encode_obs_compact(false).2;
+            if !compact_mask.iter().any(|legal| *legal) {
+                for seat in seats.iter_mut() {
+                    seat.update_with_keep_cans(event, true)?;
+                }
+                continue;
+            }
             let started = Instant::now();
             let (planes, mask) = seats[usize::from(actor)].encode_obs(4, false);
             stats
