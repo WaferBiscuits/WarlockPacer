@@ -107,6 +107,57 @@ fn run() -> Result<(), String> {
             println!("{}", train_bench::report_to_json(&report));
             Ok(())
         }
+        "riichi-dump" => {
+            let sets = args
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(4);
+            let threads = args
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1);
+            let key = args
+                .next()
+                .map(|s| {
+                    let trimmed = s.trim_start_matches("0x");
+                    u64::from_str_radix(trimmed, 16)
+                        .or_else(|_| s.parse::<u64>())
+                        .map_err(|e| format!("invalid seed key: {}", e))
+                })
+                .transpose()?
+                .unwrap_or(riichi_bench::DEFAULT_KEY);
+            let sample_every = args
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(4);
+            let limit = args
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(256);
+            let out = args
+                .next()
+                .ok_or_else(|| "usage: riichi-dump <sets> <threads> <key> <sample_every> <limit> <out.bin>".to_string())?;
+            let states = riichi_bench::run_riichi_dump(
+                sets,
+                threads,
+                key,
+                sample_every,
+                limit,
+                std::path::Path::new(&out),
+            )
+            .map_err(|e| format!("dump failed: {:#}", e))?;
+            match states {
+                Some(values) => println!(
+                    "{{\"states\": {}, \"planes\": {}, \"tiles\": {}, \"slots\": {}}}",
+                    values.count,
+                    mortal_net::MORTAL_PLANES,
+                    mortal_net::MORTAL_TILES,
+                    mortal_net::MORTAL_SLOTS
+                ),
+                None => return Err("no states dumped".to_string()),
+            }
+            Ok(())
+        }
         "mortal-gen-states" => {
             let count = args
                 .next()

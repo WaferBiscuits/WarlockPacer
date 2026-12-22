@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Instant;
@@ -33,11 +34,63 @@ impl ProbeStats {
     }
 }
 
+pub struct StateBag {
+    planes: Mutex<Vec<f32>>,
+    masks: Mutex<Vec<f32>>,
+    limit: usize,
+    taken: AtomicU64,
+}
+
+impl StateBag {
+    fn new(limit: usize) -> Self {
+        Self {
+            planes: Mutex::new(Vec::new()),
+            masks: Mutex::new(Vec::new()),
+            limit,
+            taken: AtomicU64::new(0),
+        }
+    }
+
+    fn offer(&self, planes: &ndarray::Array2<f32>, mask: &ndarray::Array1<bool>, planes_per_state: usize) {
+        if self.taken.load(Ordering::Relaxed) as usize >= self.limit {
+            return;
+        }
+        if self.taken.fetch_add(1, Ordering::Relaxed) as usize >= self.limit {
+            return;
+        }
+        let mut plane_target = self.planes.lock().expect("plane bag poisoned");
+        for value in planes.iter() {
+            plane_target.push(*value);
+        }
+        let mut mask_target = self.masks.lock().expect("mask bag poisoned");
+        for value in mask.iter() {
+            mask_target.push(if *value { 1.0f32 } else { 0.0f32 });
+        }
+        debug_assert_eq!(plane_target.len() % planes_per_state, 0);
+    }
+
+    fn into_stateset(self) -> Option<crate::mortal_net::StateSet> {
+        let count = {
+            let planes = self.planes.lock().expect("plane bag poisoned");
+            planes.len() / (crate::mortal_net::MORTAL_PLANES * crate::mortal_net::MORTAL_TILES)
+        };
+        if count == 0 {
+            return None;
+        }
+        Some(crate::mortal_net::StateSet {
+            count,
+            planes: self.planes.into_inner().expect("plane bag poisoned"),
+            masks: self.masks.into_inner().expect("mask bag poisoned"),
+        })
+    }
+}
+
 struct TimedTsumogiri {
     seat: Tsumogiri,
     sample_every: u64,
     seen: u64,
     stats: Arc<ProbeStats>,
+    bag: Option<Arc<StateBag>>,
 }
 
 impl Agent for TimedTsumogiri {
@@ -54,8 +107,15 @@ impl Agent for TimedTsumogiri {
         self.seen += 1;
         if self.sample_every > 0 && self.seen.is_multiple_of(self.sample_every) {
             let t4 = Instant::now();
-            let (_obs4, _mask4) = state.encode_obs(4, false);
+            let (obs4, mask4) = state.encode_obs(4, false);
             let d4 = t4.elapsed().as_nanos() as u64;
+            if let Some(bag) = &self.bag {
+                bag.offer(
+                    &obs4,
+                    &mask4,
+                    crate::mortal_net::MORTAL_PLANES * crate::mortal_net::MORTAL_TILES,
+                );
+            }
             let t3 = Instant::now();
             let (_obs3, mask3) = state.encode_obs(3, false);
             let d3 = t3.elapsed().as_nanos() as u64;
@@ -99,6 +159,7 @@ fn run_batch(
     key: u64,
     sample_every: u64,
     stats: Arc<ProbeStats>,
+    bag: Option<Arc<StateBag>>,
 ) -> Result<BatchOutcome> {
     let game_count = set_count * 4;
     let mut seeds: Vec<(u64, u64)> = Vec::with_capacity(game_count as usize);
@@ -126,6 +187,7 @@ fn run_batch(
                 sample_every,
                 seen: 0,
                 stats: Arc::clone(&stats),
+                bag: bag.clone(),
             })
         },
         &slots,
@@ -190,6 +252,7 @@ pub fn run_riichi_bench(
     let active_threads = threads.max(1).min(sets.max(1));
     let sets_per_thread = sets.div_ceil(active_threads);
     let stats = Arc::new(ProbeStats::new());
+    let bag: Option<Arc<StateBag>> = None;
 
     let start = Instant::now();
     let outcomes = thread::scope(|scope| {
@@ -202,8 +265,9 @@ pub fn run_riichi_bench(
                 continue;
             }
             let shared = Arc::clone(&stats);
+            let bag_handle = bag.clone();
             handles.push(scope.spawn(move || {
-                run_batch(set_start, set_count, key, sample_every, shared)
+                run_batch(set_start, set_count, key, sample_every, shared, bag_handle)
             }));
         }
         handles
@@ -276,6 +340,67 @@ pub fn run_riichi_bench(
         average_legal_options,
         scores_total,
     })
+}
+
+pub fn run_riichi_dump(
+    sets: u64,
+    threads: u64,
+    key: u64,
+    sample_every: u64,
+    limit: usize,
+    out: &std::path::Path,
+) -> Result<Option<crate::mortal_net::StateSet>> {
+    riichi::algo::shanten::ensure_init();
+    riichi::algo::agari::ensure_init();
+
+    let active_threads = threads.max(1).min(sets.max(1));
+    let sets_per_thread = sets.div_ceil(active_threads);
+    let stats = Arc::new(ProbeStats::new());
+    let bag = Arc::new(StateBag::new(limit));
+
+    thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for slot in 0..active_threads {
+            let set_start = 1 + slot * sets_per_thread;
+            let remaining = sets.saturating_sub(slot * sets_per_thread);
+            let set_count = sets_per_thread.min(remaining);
+            if set_count == 0 {
+                continue;
+            }
+            let shared = Arc::clone(&stats);
+            let bag_handle = Arc::clone(&bag);
+            handles.push(scope.spawn(move || {
+                run_batch(set_start, set_count, key, sample_every, shared, Some(bag_handle))
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("dump thread panicked"))
+            .collect::<Result<Vec<_>>>()
+    })?;
+
+    let states = match Arc::try_unwrap(bag) {
+        Ok(bag) => bag.into_stateset(),
+        Err(shared) => {
+            let planes = shared.planes.lock().expect("plane bag poisoned").clone();
+            let masks = shared.masks.lock().expect("mask bag poisoned").clone();
+            let count = planes.len()
+                / (crate::mortal_net::MORTAL_PLANES * crate::mortal_net::MORTAL_TILES);
+            if count == 0 {
+                None
+            } else {
+                Some(crate::mortal_net::StateSet { count, planes, masks })
+            }
+        }
+    };
+
+    match &states {
+        Some(values) => {
+            values.write(out)?;
+        }
+        None => return Ok(None),
+    }
+    Ok(states)
 }
 
 pub fn report_to_json(report: &RiichiBenchReport) -> String {
