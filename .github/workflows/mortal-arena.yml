@@ -70,13 +70,11 @@ jobs:
             else
               curl -sSL --retry 5 --retry-delay 3 -o "$RUNNER_TEMP/${slot}.safetensors" "$spec"
               ls -l "$RUNNER_TEMP/${slot}.safetensors" >> out/disk.txt
-              echo "${slot}.safetensors"
+              echo "$RUNNER_TEMP/${slot}.safetensors"
             fi
           }
           CH=$(resolve "$CHALLENGER" challenger)
           CP=$(resolve "$CHAMPION" champion)
-          if [ "$CH" = "mortal_582500.safetensors" ]; then CH="$RUNNER_TEMP/mortal_582500.safetensors"; fi
-          if [ "$CP" = "mortal_582500.safetensors" ]; then CP="$RUNNER_TEMP/mortal_582500.safetensors"; fi
           echo "CHALLENGER_PATH=$CH" >> "$GITHUB_ENV"
           echo "CHAMPION_PATH=$CP" >> "$GITHUB_ENV"
       - name: Arena
