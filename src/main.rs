@@ -125,10 +125,10 @@ fn run() -> Result<(), String> {
         "mortal-check" => {
             let states_path = args
                 .next()
-                .ok_or_else(|| "usage: mortal-check <states.bin> <weights.safetensors> [torch_q.f32] [latency_samples]".to_string())?;
+                .ok_or_else(|| "usage: mortal-check <states.bin> <weights.safetensors> [reference_dir] [latency_samples]".to_string())?;
             let weights_path = args
                 .next()
-                .ok_or_else(|| "usage: mortal-check <states.bin> <weights.safetensors> [torch_q.f32] [latency_samples]".to_string())?;
+                .ok_or_else(|| "usage: mortal-check <states.bin> <weights.safetensors> [reference_dir] [latency_samples]".to_string())?;
             let reference = args.next();
             let latency_samples = args
                 .next()

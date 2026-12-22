@@ -219,9 +219,11 @@ impl MortalNet {
         self.param_count
     }
 
-    pub fn encode(&self, obs: &Tensor) -> Result<Tensor> {
+    pub fn encode_stages(&self, obs: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
         let mut hidden = conv1d(obs, &self.stem, None)?;
-        for block in &self.blocks {
+        let stem_out = hidden.clone();
+        let mut first_block = hidden.clone();
+        for (index, block) in self.blocks.iter().enumerate() {
             let branch = block.norm_a.apply(&hidden)?;
             let branch = mish(&branch)?;
             let branch = conv1d(&branch, &block.conv_a, Some(&block.conv_a_bias))?;
@@ -229,6 +231,9 @@ impl MortalNet {
             let branch = conv1d(&branch, &block.conv_b, None)?;
             let branch = channel_attention(&branch, block)?;
             hidden = (&hidden + &branch)?;
+            if index == 0 {
+                first_block = hidden.clone();
+            }
         }
         let hidden = self.norm_tail.apply(&hidden)?;
         let hidden = mish(&hidden)?;
@@ -236,9 +241,15 @@ impl MortalNet {
         let hidden = mish(&hidden)?;
         let batch = hidden.dim(0)?;
         let flat = hidden.reshape((batch, TAIL_CHANNELS * MORTAL_TILES))?;
-        Ok(flat
+        let phi = flat
             .matmul(&self.linear_tail)?
-            .broadcast_add(&self.linear_tail_bias)?)
+            .broadcast_add(&self.linear_tail_bias)?;
+        Ok((stem_out, first_block, phi))
+    }
+
+    pub fn encode(&self, obs: &Tensor) -> Result<Tensor> {
+        let (_, _, phi) = self.encode_stages(obs)?;
+        Ok(phi)
     }
 
     pub fn q_values(&self, obs: &Tensor, mask: &Tensor) -> Result<Tensor> {
@@ -373,13 +384,38 @@ pub struct CheckReport {
     pub states: usize,
     pub threads: usize,
     pub reference_present: bool,
-    pub all_slot_max_abs_diff: f64,
     pub legal_slot_max_abs_diff: f64,
     pub argmax_agreement: f64,
+    pub stem_max_abs_diff: f64,
+    pub block1_max_abs_diff: f64,
+    pub phi_max_abs_diff: f64,
     pub batch1_p50_ms: f64,
     pub batch1_p95_ms: f64,
     pub throughput_states_per_second: f64,
     pub encode_ms_per_state: f64,
+}
+
+fn load_flat_reference(path: &Path, expected: usize) -> Result<Vec<f32>> {
+    let bytes = std::fs::read(path)?;
+    anyhow::ensure!(bytes.len() == expected * 4, "reference shape mismatch at {}", path.display());
+    let mut values = Vec::with_capacity(expected);
+    let mut offset = 0usize;
+    for _ in 0..expected {
+        values.push(f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()));
+        offset += 4;
+    }
+    Ok(values)
+}
+
+fn max_abs_diff(left: &[f32], right: &[f32]) -> f64 {
+    let mut worst = 0.0f64;
+    for (a, b) in left.iter().zip(right.iter()) {
+        let diff = (f64::from(*a) - f64::from(*b)).abs();
+        if diff.is_finite() && diff > worst {
+            worst = diff;
+        }
+    }
+    worst
 }
 
 fn argmax_of(row: &[f32]) -> usize {
@@ -403,7 +439,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 pub fn run_check(
     states: &StateSet,
     weights: &Path,
-    reference: Option<&Path>,
+    reference_dir: Option<&Path>,
     latency_samples: usize,
 ) -> Result<CheckReport> {
     let dev = Device::Cpu;
@@ -413,43 +449,62 @@ pub fn run_check(
     let q = net.q_values(&obs, &mask)?;
     let q_rows = q.to_vec2::<f32>()?;
 
-    let mut all_slot_max = 0.0f64;
     let mut legal_slot_max = 0.0f64;
     let mut agreement = 0.0f64;
     let mut reference_present = false;
+    let mut stem_diff = 0.0f64;
+    let mut block1_diff = 0.0f64;
+    let mut phi_diff = 0.0f64;
 
-    if let Some(path) = reference {
-        let bytes = std::fs::read(path)?;
-        anyhow::ensure!(bytes.len() == states.count * MORTAL_SLOTS * 4, "reference length mismatch");
-        let mut offset = 0usize;
-        let mut reference_rows = Vec::with_capacity(states.count);
-        for _ in 0..states.count {
-            let mut row = Vec::with_capacity(MORTAL_SLOTS);
-            for _ in 0..MORTAL_SLOTS {
-                row.push(f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()));
-                offset += 4;
-            }
-            reference_rows.push(row);
-        }
+    if let Some(dir) = reference_dir {
+        let q_path = dir.join("torch_q.f32");
+        let reference_rows = load_flat_reference(&q_path, states.count * MORTAL_SLOTS)?;
         let mut agreed = 0usize;
-        for (index, row) in reference_rows.iter().enumerate() {
+        for index in 0..states.count {
             let ours = &q_rows[index];
             for slot in 0..MORTAL_SLOTS {
-                let left = f64::from(row[slot]);
-                let right = f64::from(ours[slot]);
-                let diff = (left - right).abs();
-                if diff.is_finite() && diff > all_slot_max {
-                    all_slot_max = diff;
+                if states.masks[index * MORTAL_SLOTS + slot] <= 0.0 {
+                    continue;
                 }
-                if states.masks[index * MORTAL_SLOTS + slot] > 0.0 && diff > legal_slot_max {
+                let row_offset = index * MORTAL_SLOTS + slot;
+                let diff = (f64::from(reference_rows[row_offset]) - f64::from(ours[slot])).abs();
+                if diff.is_finite() && diff > legal_slot_max {
                     legal_slot_max = diff;
                 }
             }
-            if argmax_of(row) == argmax_of(ours) {
+            let mut best = 0usize;
+            for slot in 0..MORTAL_SLOTS {
+                let row_offset = index * MORTAL_SLOTS + best;
+                let candidate = index * MORTAL_SLOTS + slot;
+                if reference_rows[candidate] > reference_rows[row_offset] {
+                    best = slot;
+                }
+            }
+            if best == argmax_of(ours) {
                 agreed += 1;
             }
         }
         agreement = agreed as f64 / states.count.max(1) as f64;
+
+        let (stem_out, first_block, phi) = net.encode_stages(&obs)?;
+        let stem_values = stem_out.flatten_all()?.to_vec1::<f32>()?;
+        let block_values = first_block.flatten_all()?.to_vec1::<f32>()?;
+        let phi_values = phi.flatten_all()?.to_vec1::<f32>()?;
+        let stem_path = dir.join("torch_stem.f32");
+        if stem_path.exists() {
+            let reference_values = load_flat_reference(&stem_path, states.count * MORTAL_CHANNELS * MORTAL_TILES)?;
+            stem_diff = max_abs_diff(&stem_values, &reference_values);
+        }
+        let block_path = dir.join("torch_block1.f32");
+        if block_path.exists() {
+            let reference_values = load_flat_reference(&block_path, states.count * MORTAL_CHANNELS * MORTAL_TILES)?;
+            block1_diff = max_abs_diff(&block_values, &reference_values);
+        }
+        let phi_path = dir.join("torch_phi.f32");
+        if phi_path.exists() {
+            let reference_values = load_flat_reference(&phi_path, states.count * 1024)?;
+            phi_diff = max_abs_diff(&phi_values, &reference_values);
+        }
         reference_present = true;
     }
 
@@ -485,9 +540,11 @@ pub fn run_check(
         states: states.count,
         threads,
         reference_present,
-        all_slot_max_abs_diff: all_slot_max,
         legal_slot_max_abs_diff: legal_slot_max,
         argmax_agreement: agreement,
+        stem_max_abs_diff: stem_diff,
+        block1_max_abs_diff: block1_diff,
+        phi_max_abs_diff: phi_diff,
         batch1_p50_ms: percentile(&latencies, 0.5),
         batch1_p95_ms: percentile(&latencies, 0.95),
         throughput_states_per_second: states.count as f64 / elapsed.max(1e-9),
@@ -497,14 +554,16 @@ pub fn run_check(
 
 pub fn check_report_to_json(report: &CheckReport) -> String {
     format!(
-        "{{\n  \"param_count\": {},\n  \"states\": {},\n  \"threads\": {},\n  \"reference_present\": {},\n  \"all_slot_max_abs_diff\": {:.6},\n  \"legal_slot_max_abs_diff\": {:.6},\n  \"argmax_agreement\": {:.4},\n  \"batch1_p50_ms\": {:.3},\n  \"batch1_p95_ms\": {:.3},\n  \"throughput_states_per_second\": {:.2},\n  \"encode_ms_per_state\": {:.3}\n}}",
+        "{{\n  \"param_count\": {},\n  \"states\": {},\n  \"threads\": {},\n  \"reference_present\": {},\n  \"legal_slot_max_abs_diff\": {:.6},\n  \"argmax_agreement\": {:.4},\n  \"stem_max_abs_diff\": {:.6},\n  \"block1_max_abs_diff\": {:.6},\n  \"phi_max_abs_diff\": {:.6},\n  \"batch1_p50_ms\": {:.3},\n  \"batch1_p95_ms\": {:.3},\n  \"throughput_states_per_second\": {:.2},\n  \"encode_ms_per_state\": {:.3}\n}}",
         report.param_count,
         report.states,
         report.threads,
         report.reference_present,
-        report.all_slot_max_abs_diff,
         report.legal_slot_max_abs_diff,
         report.argmax_agreement,
+        report.stem_max_abs_diff,
+        report.block1_max_abs_diff,
+        report.phi_max_abs_diff,
         report.batch1_p50_ms,
         report.batch1_p95_ms,
         report.throughput_states_per_second,

@@ -59,19 +59,19 @@ jobs:
           python3 scripts/mortal_export.py \
             "$RUNNER_TEMP/mortal_582500.pth" \
             out/states.bin \
-            out/torch_q.f32 \
+            out \
             "$RUNNER_TEMP/mortal_582500.safetensors" \
             out/torch_report.json
       - name: Candle check single thread
         run: |
           set -euo pipefail
           RAYON_NUM_THREADS=1 ./target/x86_64-unknown-linux-gnu/release/jong4c mortal-check \
-            out/states.bin "$RUNNER_TEMP/mortal_582500.safetensors" out/torch_q.f32 60 > out/candle_check_1t.json
+            out/states.bin "$RUNNER_TEMP/mortal_582500.safetensors" out 60 > out/candle_check_1t.json
       - name: Candle check four threads
         run: |
           set -euo pipefail
           RAYON_NUM_THREADS=4 ./target/x86_64-unknown-linux-gnu/release/jong4c mortal-check \
-            out/states.bin "$RUNNER_TEMP/mortal_582500.safetensors" out/torch_q.f32 60 > out/candle_check_4t.json
+            out/states.bin "$RUNNER_TEMP/mortal_582500.safetensors" out 60 > out/candle_check_4t.json
       - name: Summary
         if: always()
         run: |

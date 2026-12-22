@@ -35,9 +35,10 @@ def read_states(path):
 def main():
     checkpoint = sys.argv[1]
     states_path = sys.argv[2]
-    reference_out = sys.argv[3]
+    reference_dir = Path(sys.argv[3])
     safetensors_out = sys.argv[4]
     report_out = sys.argv[5]
+    reference_dir.mkdir(parents=True, exist_ok=True)
 
     model_dir = os.environ.get("MODEL_DIR")
     if model_dir:
@@ -110,13 +111,18 @@ def main():
                 }
             )
 
+        stem_out = brain.encoder.net[0](obs_tensor)
+        block_out = brain.encoder.net[1](stem_out)
         phi = brain(obs_tensor)
         q = dqn(phi, mask_tensor)
 
     legal = mask_tensor
     q_legal = q.masked_fill(~legal, 0.0)
     reference = q_legal.to(torch.float32).contiguous().numpy()
-    reference.tofile(reference_out)
+    reference.tofile(reference_dir / "torch_q.f32")
+    stem_out.to(torch.float32).contiguous().numpy().tofile(reference_dir / "torch_stem.f32")
+    block_out.to(torch.float32).contiguous().numpy().tofile(reference_dir / "torch_block1.f32")
+    phi.to(torch.float32).contiguous().numpy().tofile(reference_dir / "torch_phi.f32")
     argmax_reference = q.argmax(-1).to(torch.int64).numpy()
 
     merged = {f"mortal.{key}": value.contiguous() for key, value in mortal_sd.items()}
