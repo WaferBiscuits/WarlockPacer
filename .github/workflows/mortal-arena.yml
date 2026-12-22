@@ -1,0 +1,110 @@
+name: mortal-arena
+
+on:
+  workflow_dispatch:
+    inputs:
+      challenger:
+        description: "challenger weights: mortal (HF teacher) or a URL"
+        required: false
+        default: "mortal"
+      champion:
+        description: "champion weights: mortal (HF teacher) or a URL"
+        required: false
+        default: "mortal"
+      sets:
+        description: "number of 4-game duplicate sets"
+        required: false
+        default: "32"
+      seed:
+        description: "seed start"
+        required: false
+        default: "1"
+      key:
+        description: "seed key (hex ok)"
+        required: false
+        default: "d5dfaa4cef265cd7"
+
+jobs:
+  arena:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/vendor-libriichi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - run: mkdir -p out && df -h . > out/disk.txt && free -m > out/mem.txt
+      - run: cargo build --release --target x86_64-unknown-linux-gnu
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out/hardware_info.json
+      - name: Fetch teacher weights
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --disable-pip-version-check torch safetensors numpy \
+            --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+          URL="https://huggingface.co/Yuchen1457/mortal-582500/resolve/7386c9f5c751a3ea75efea99737cef5a5ef950f1/mortal_582500.pth"
+          curl -sSL --retry 4 --retry-delay 2 "$URL" -o "$RUNNER_TEMP/mortal_582500.pth"
+          echo "738e0d6e3c0ce9671629554ad39abd147d2ffbac676e80b194c83f2acc0fea20  $RUNNER_TEMP/mortal_582500.pth" > "$RUNNER_TEMP/expected.sha256"
+          sha256sum -c "$RUNNER_TEMP/expected.sha256"
+          python3 scripts/export_safetensors.py \
+            "$RUNNER_TEMP/mortal_582500.pth" \
+            "$RUNNER_TEMP/mortal_582500.safetensors"
+          ls -l "$RUNNER_TEMP/mortal_582500.safetensors" >> out/disk.txt
+      - name: Resolve weights
+        env:
+          CHALLENGER: ${{ inputs.challenger }}
+          CHAMPION: ${{ inputs.champion }}
+        run: |
+          set -euo pipefail
+          resolve() {
+            local spec="$1" slot="$2"
+            if [ "$spec" = "mortal" ]; then
+              echo "mortal_582500.safetensors"
+            else
+              curl -sSL --retry 5 --retry-delay 3 -o "$RUNNER_TEMP/${slot}.safetensors" "$spec"
+              ls -l "$RUNNER_TEMP/${slot}.safetensors" >> out/disk.txt
+              echo "${slot}.safetensors"
+            fi
+          }
+          CH=$(resolve "$CHALLENGER" challenger)
+          CP=$(resolve "$CHAMPION" champion)
+          if [ "$CH" = "mortal_582500.safetensors" ]; then CH="$RUNNER_TEMP/mortal_582500.safetensors"; fi
+          if [ "$CP" = "mortal_582500.safetensors" ]; then CP="$RUNNER_TEMP/mortal_582500.safetensors"; fi
+          echo "CHALLENGER_PATH=$CH" >> "$GITHUB_ENV"
+          echo "CHAMPION_PATH=$CP" >> "$GITHUB_ENV"
+      - name: Arena
+        env:
+          SETS: ${{ inputs.sets }}
+          SEED: ${{ inputs.seed }}
+          KEY: ${{ inputs.key }}
+        run: |
+          set -euo pipefail
+          RAYON_NUM_THREADS=4 timeout --signal=TERM --kill-after=60 "5400s" \
+            ./target/x86_64-unknown-linux-gnu/release/jong4c arena \
+              "$CHALLENGER_PATH" "$CHAMPION_PATH" "$SETS" "$SEED" "$KEY" \
+            > out/arena_report.json 2> out/arena_time.txt || {
+              tail -n 40 out/arena_time.txt >&2
+              exit 1
+            }
+          cat out/arena_report.json
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### arena ${{ inputs.challenger }} vs ${{ inputs.champion }}"
+            echo '```'
+            cat out/arena_report.json 2>/dev/null || tail -n 20 out/arena_time.txt 2>/dev/null || true
+            echo '```'
+            grep -E "Elapsed|Maximum resident" out/arena_time.txt 2>/dev/null || true
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arena-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/*.json
+            out/*.txt
+          retention-days: 90
