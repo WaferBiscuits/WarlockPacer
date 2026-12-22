@@ -459,23 +459,17 @@ pub fn run_label(
             if records == 0 {
                 continue;
             }
-            let allowed = if options.max_states == 0 {
-                records as u64
-            } else {
-                (options.max_states - report.written).min(records as u64)
-            };
-            let keep = (allowed as usize) * RECORD_BYTES;
-            for index in 0..allowed as usize {
+            if options.max_states != 0 && report.written >= options.max_states {
+                stop = true;
+                break;
+            }
+            for index in 0..records {
                 let base = index * RECORD_BYTES;
                 let ordinal = (options.ordinal_base + report.written + index as u64) as u32;
                 bytes[base..base + 4].copy_from_slice(&ordinal.to_le_bytes());
             }
-            writer.write_all(&bytes[..keep])?;
-            report.written += allowed;
-            if allowed < records as u64 {
-                stop = true;
-                break;
-            }
+            writer.write_all(&bytes)?;
+            report.written += records as u64;
         }
         if options.max_hanchan != 0 && report.hanchan >= options.max_hanchan {
             stop = true;
