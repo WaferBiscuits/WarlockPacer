@@ -578,13 +578,6 @@ unsafe fn accumulate_eight_rows_avx2(
         let mut acc5 = _mm256_loadu_ps(out_ptr.add(5 * n + column));
         let mut acc6 = _mm256_loadu_ps(out_ptr.add(6 * n + column));
         let mut acc7 = _mm256_loadu_ps(out_ptr.add(7 * n + column));
-        let mut acc1 = _mm256_setzero_ps();
-        let mut acc2 = _mm256_setzero_ps();
-        let mut acc3 = _mm256_setzero_ps();
-        let mut acc4 = _mm256_setzero_ps();
-        let mut acc5 = _mm256_setzero_ps();
-        let mut acc6 = _mm256_setzero_ps();
-        let mut acc7 = _mm256_setzero_ps();
         for depth in depth_start..depth_end {
             let source = _mm256_loadu_ps(b_ptr.add(depth * n + column));
             acc0 = _mm256_fmadd_ps(
