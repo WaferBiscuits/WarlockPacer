@@ -15,6 +15,9 @@ const TILES: usize = 34;
 const SLOTS: usize = 46;
 const TAIL: usize = 32;
 const BATCH_NORM_EPS: f32 = 1e-3;
+const TABLE_LIMIT: f32 = 16.0;
+const TABLE_STEP: f32 = 512.0;
+const TABLE_SIZE: usize = 16384;
 
 struct Affine {
     scale: Vec<f32>,
@@ -43,6 +46,7 @@ pub struct FastProbe {
 }
 
 pub struct MortalFast {
+    mish_table: Vec<f32>,
     stem: Vec<f32>,
     blocks: Vec<FastBlock>,
     tail_norm: Affine,
@@ -190,7 +194,14 @@ impl MortalFast {
         let dqn = reorder_linear(&gather(&map, "dqn.net.weight")?, SLOTS + 1, 1024);
         let dqn_bias = gather(&map, "dqn.net.bias")?;
 
+        let mut mish_table = Vec::with_capacity(TABLE_SIZE + 1);
+        for index in 0..=TABLE_SIZE {
+            let x = -TABLE_LIMIT + index as f32 / TABLE_STEP;
+            mish_table.push(mish_exact(x));
+        }
+
         Ok(Self {
+            mish_table,
             stem,
             blocks,
             tail_norm,
@@ -314,7 +325,7 @@ impl MortalFast {
                         for channel in 0..CHANNELS {
                             sum += block.attention_w0[channel * hidden + unit] * source[channel];
                         }
-                        first[unit] = mish_scalar(sum);
+                        first[unit] = mish_table_lookup(&self.mish_table, sum);
                     }
                     for channel in 0..CHANNELS {
                         let mut sum = block.attention_b1[channel];
@@ -362,10 +373,11 @@ impl MortalFast {
             let current = &hidden;
             let mut branch = current.clone();
             self.apply_affine(&mut branch, &block.norm_a, CHANNELS);
-            branch.par_iter_mut().for_each(|value| *value = mish_scalar(*value));
+            let table = &self.mish_table;
+            branch.par_iter_mut().for_each(|value| *value = mish_table_lookup(table, *value));
             let mut projected = self.conv(&branch, rows, CHANNELS, &block.conv_a, CHANNELS);
             self.add_bias(&mut projected, &block.conv_a_bias, CHANNELS);
-            projected.par_iter_mut().for_each(|value| *value = mish_scalar(*value));
+            projected.par_iter_mut().for_each(|value| *value = mish_table_lookup(table, *value));
             let mut second = self.conv(&projected, rows, CHANNELS, &block.conv_b, CHANNELS);
             if first {
                 report.resunit1 = second.clone();
@@ -396,10 +408,11 @@ impl MortalFast {
 
         let mut tail = hidden;
         self.apply_affine(&mut tail, &self.tail_norm, CHANNELS);
-        tail.par_iter_mut().for_each(|value| *value = mish_scalar(*value));
+        let tail_table = &self.mish_table;
+        tail.par_iter_mut().for_each(|value| *value = mish_table_lookup(tail_table, *value));
         let mut tapered = self.conv(&tail, rows, CHANNELS, &self.tail_conv, TAIL);
         self.add_bias(&mut tapered, &self.tail_conv_bias, TAIL);
-        tapered.par_iter_mut().for_each(|value| *value = mish_scalar(*value));
+        tapered.par_iter_mut().for_each(|value| *value = mish_table_lookup(tail_table, *value));
 
         let flat_dim = TAIL * TILES;
         let mut phi = vec![0.0f32; batch * 1024];
@@ -408,7 +421,7 @@ impl MortalFast {
             let base = chunk_index * 2048;
             for (offset, value) in block.iter_mut().enumerate() {
                 let index = (base + offset) % 1024;
-                *value = mish_scalar(*value + self.tail_linear_bias[index]);
+                *value = mish_table_lookup(&self.mish_table, *value + self.tail_linear_bias[index]);
             }
         });
 
@@ -457,7 +470,7 @@ impl MortalFast {
         for _ in 0..repetitions {
             sink = self.conv(&x, rows, CHANNELS, kernel, CHANNELS);
         }
-        let _ = sink;
+        std::hint::black_box(&sink);
         started.elapsed().as_secs_f64()
     }
 
@@ -477,9 +490,25 @@ impl MortalFast {
 }
 
 #[inline]
-fn mish_scalar(value: f32) -> f32 {
+fn mish_exact(value: f32) -> f32 {
     let softplus = value.max(0.0) + ((-value.abs()).exp() + 1.0).ln();
     value * softplus.tanh()
+}
+
+#[inline]
+fn mish_table_lookup(table: &[f32], value: f32) -> f32 {
+    if value >= TABLE_LIMIT {
+        return value;
+    }
+    if value <= -TABLE_LIMIT {
+        return mish_exact(value);
+    }
+    let position = (value + TABLE_LIMIT) * TABLE_STEP;
+    let index = position as usize;
+    let fraction = position - index as f32;
+    let left = table[index];
+    let right = table[index + 1];
+    left + fraction * (right - left)
 }
 
 #[inline]
