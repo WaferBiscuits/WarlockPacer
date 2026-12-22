@@ -261,7 +261,7 @@ impl MortalFast {
 
     fn gemm(&self, a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, k: usize) {
         let rows_per_tile = 8usize;
-        let depth_panel = 32usize;
+        let depth_panel = k;
         out.fill(0.0);
         let mut depth_start = 0usize;
         while depth_start < k {
