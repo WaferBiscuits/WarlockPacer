@@ -111,6 +111,63 @@ def main():
                 }
             )
 
+        torch.set_num_threads(4)
+        for _ in range(3):
+            _ = dqn(brain(obs_tensor), mask_tensor)
+        t_stem = 0.0
+        t_blocks = 0.0
+        t_tail = 0.0
+        t_dqn = 0.0
+        t_conv = 0.0
+        t_ca = 0.0
+        t_act = 0.0
+        breakdown_rounds = 3
+        for _ in range(breakdown_rounds):
+            t0 = time.perf_counter()
+            h = brain.encoder.net[0](obs_tensor)
+            t1 = time.perf_counter()
+            t_stem += t1 - t0
+            for idx in range(1, num_blocks + 1):
+                blk = brain.encoder.net[idx]
+                c0 = time.perf_counter()
+                b = blk.res_unit[0](h)
+                b = blk.res_unit[1](b)
+                c1 = time.perf_counter()
+                b = blk.res_unit[2](b)
+                c2 = time.perf_counter()
+                b = blk.res_unit[3](b)
+                b = blk.res_unit[4](b)
+                c3 = time.perf_counter()
+                b = blk.res_unit[5](b)
+                c4 = time.perf_counter()
+                b = blk.ca(b)
+                c5 = time.perf_counter()
+                h = h + b
+                c6 = time.perf_counter()
+                t_act += (c1 - c0) + (c3 - c2) + (c6 - c5)
+                t_conv += (c2 - c1) + (c4 - c3)
+                t_ca += c5 - c4
+            t2 = time.perf_counter()
+            t_blocks += t2 - t1
+            for idx in range(num_blocks + 1, len(brain.encoder.net)):
+                h = brain.encoder.net[idx](h)
+            phi_b = brain.actv(h)
+            t3 = time.perf_counter()
+            _ = dqn(phi_b, mask_tensor)
+            t4 = time.perf_counter()
+            t_tail += t3 - t2
+            t_dqn += t4 - t3
+        scale = 1000.0 / (obs.shape[0] * breakdown_rounds)
+        stage_breakdown_4t_ms_per_state = {
+            "stem": t_stem * scale,
+            "blocks_total": t_blocks * scale,
+            "blocks_conv": t_conv * scale,
+            "blocks_bn_mish_add": t_act * scale,
+            "blocks_ca": t_ca * scale,
+            "tail": t_tail * scale,
+            "dqn": t_dqn * scale,
+        }
+
         stem_out = brain.encoder.net[0](obs_tensor)
         first_block = brain.encoder.net[1]
         res_unit_out = first_block.res_unit(stem_out)
@@ -147,11 +204,16 @@ def main():
     report = {
         "backend": "torch",
         "torch_version": torch.__version__,
+        "mkldnn_available": bool(getattr(torch.backends, "mkldnn", None) and torch.backends.mkldnn.is_available()),
+        "mkldnn_enabled": bool(getattr(torch.backends, "mkldnn", None) and torch.backends.mkldnn.enabled),
+        "mkl_available": bool(getattr(torch.backends, "mkl", None) and torch.backends.mkl.is_available()),
+        "openmp_available": bool(getattr(torch.backends, "openmp", None) and torch.backends.openmp.is_available()),
         "parameter_count": parameter_count,
         "conv_channels": conv_channels,
         "num_blocks": num_blocks,
         "states": int(obs.shape[0]),
         "sweep": sweep,
+        "stage_breakdown_4t_ms_per_state": stage_breakdown_4t_ms_per_state,
         "argmax_digest": int(argmax_reference.sum()),
         "legal_slot_sum": float(reference.sum()),
     }

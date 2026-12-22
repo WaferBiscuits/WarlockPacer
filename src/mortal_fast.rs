@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 use candle_core::{safetensors, Device, Tensor};
@@ -12,23 +13,31 @@ const CHANNELS: usize = 192;
 const BLOCKS: usize = 40;
 const PLANES: usize = 1012;
 const TILES: usize = 34;
+const PADDED_TILES: usize = TILES + 2;
 const SLOTS: usize = 46;
 const TAIL: usize = 32;
+const HIDDEN_DIM: usize = 1024;
+const ATTN_HIDDEN: usize = CHANNELS / 16;
 const BATCH_NORM_EPS: f32 = 1e-3;
-const TABLE_LIMIT: f32 = 16.0;
-const TABLE_STEP: f32 = 512.0;
-const TABLE_SIZE: usize = 16384;
+const PACK_N: usize = 32;
+const PARALLEL_SAMPLE_THRESHOLD: usize = 4;
 
 struct Affine {
     scale: Vec<f32>,
     shift: Vec<f32>,
 }
 
+struct PackedConv {
+    weights: Vec<f32>,
+    in_channels: usize,
+    out_channels: usize,
+}
+
 struct FastBlock {
     norm_a: Affine,
-    conv_a: Vec<f32>,
+    conv_a: PackedConv,
     conv_a_bias: Vec<f32>,
-    conv_b: Vec<f32>,
+    conv_b: PackedConv,
     attention_w0: Vec<f32>,
     attention_b0: Vec<f32>,
     attention_w1: Vec<f32>,
@@ -45,12 +54,42 @@ pub struct FastProbe {
     pub phi: Vec<f32>,
 }
 
+#[derive(Clone, Copy)]
+enum Epilogue<'a> {
+    None,
+    BiasMish(&'a [f32]),
+}
+
+#[derive(Clone, Copy)]
+enum SimdLevel {
+    Scalar,
+    Avx2,
+    Avx512,
+}
+
+impl SimdLevel {
+    fn detect() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                return Self::Avx512;
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                return Self::Avx2;
+            }
+        }
+        Self::Scalar
+    }
+}
+
 pub struct MortalFast {
-    mish_table: Vec<f32>,
-    stem: Vec<f32>,
+    simd: SimdLevel,
+    stem: PackedConv,
     blocks: Vec<FastBlock>,
     tail_norm: Affine,
-    tail_conv: Vec<f32>,
+    tail_conv: PackedConv,
     tail_conv_bias: Vec<f32>,
     tail_linear: Vec<f32>,
     tail_linear_bias: Vec<f32>,
@@ -62,43 +101,89 @@ fn flat(tensor: &Tensor) -> Result<Vec<f32>> {
     Ok(tensor.flatten_all()?.to_vec1::<f32>()?)
 }
 
-fn reorder_conv(raw: &[f32], out_channels: usize, in_channels: usize, kernel: usize) -> Vec<f32> {
-    let mut reordered = vec![0.0f32; kernel * in_channels * out_channels];
-    for out_index in 0..out_channels {
-        for tap in 0..kernel {
-            for in_index in 0..in_channels {
-                let source = (out_index * in_channels + in_index) * kernel + tap;
-                reordered[(tap * in_channels + in_index) * out_channels + out_index] = raw[source];
+fn gather(map: &HashMap<String, Tensor>, key: &str) -> Result<Vec<f32>> {
+    flat(map.get(key).ok_or_else(|| anyhow!("missing {key}"))?)
+}
+
+fn pack_conv(raw: &[f32], out_channels: usize, in_channels: usize, scale: Option<&[f32]>) -> PackedConv {
+    debug_assert_eq!(out_channels % PACK_N, 0);
+    let n_tiles = out_channels / PACK_N;
+    let k_total = 3 * in_channels;
+    let mut weights = vec![0.0f32; n_tiles * k_total * PACK_N];
+    for n_tile in 0..n_tiles {
+        let out_base = n_tile * PACK_N;
+        let tile_dst = &mut weights[n_tile * k_total * PACK_N..(n_tile + 1) * k_total * PACK_N];
+        for tap in 0..3 {
+            for in_ch in 0..in_channels {
+                let k_idx = tap * in_channels + in_ch;
+                let dst = &mut tile_dst[k_idx * PACK_N..(k_idx + 1) * PACK_N];
+                for lane in 0..PACK_N {
+                    let out_ch = out_base + lane;
+                    let src = (out_ch * in_channels + in_ch) * 3 + tap;
+                    let factor = match scale {
+                        Some(values) => values[out_ch],
+                        None => 1.0,
+                    };
+                    dst[lane] = raw[src] * factor;
+                }
             }
         }
     }
-    reordered
+    PackedConv {
+        weights,
+        in_channels,
+        out_channels,
+    }
 }
 
-fn reorder_linear(raw: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-    let mut reordered = vec![0.0f32; out_dim * in_dim];
-    for out_index in 0..out_dim {
-        for in_index in 0..in_dim {
-            reordered[in_index * out_dim + out_index] = raw[out_index * in_dim + in_index];
+fn reorder_linear_col_packed(raw: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
+    if out_dim % PACK_N == 0 {
+        let n_tiles = out_dim / PACK_N;
+        let mut out = vec![0.0f32; n_tiles * in_dim * PACK_N];
+        for n_tile in 0..n_tiles {
+            let out_base = n_tile * PACK_N;
+            let dst_tile = &mut out[n_tile * in_dim * PACK_N..(n_tile + 1) * in_dim * PACK_N];
+            for in_idx in 0..in_dim {
+                let dst = &mut dst_tile[in_idx * PACK_N..(in_idx + 1) * PACK_N];
+                for lane in 0..PACK_N {
+                    dst[lane] = raw[(out_base + lane) * in_dim + in_idx];
+                }
+            }
+        }
+        return out;
+    }
+    let mut out = vec![0.0f32; out_dim * in_dim];
+    for out_idx in 0..out_dim {
+        for in_idx in 0..in_dim {
+            out[in_idx * out_dim + out_idx] = raw[out_idx * in_dim + in_idx];
         }
     }
-    reordered
+    out
 }
 
-fn reorder_tail_linear(raw: &[f32]) -> Vec<f32> {
-    let out_dim = 1024usize;
+fn pack_tail_linear(raw: &[f32]) -> Vec<f32> {
     let flat_dim = TAIL * TILES;
-    let mut reordered = vec![0.0f32; out_dim * flat_dim];
-    for out_index in 0..out_dim {
+    let n_tiles = HIDDEN_DIM / PACK_N;
+    let mut out = vec![0.0f32; n_tiles * flat_dim * PACK_N];
+    for n_tile in 0..n_tiles {
+        let out_base = n_tile * PACK_N;
+        let dst_tile = &mut out[n_tile * flat_dim * PACK_N..(n_tile + 1) * flat_dim * PACK_N];
         for tile in 0..TILES {
-            for channel in 0..TAIL {
-                let our_index = tile * TAIL + channel;
-                let source = out_index * flat_dim + channel * TILES + tile;
-                reordered[our_index * out_dim + out_index] = raw[source];
+            for ch in 0..TAIL {
+                let k_idx = tile * TAIL + ch;
+                let src_k = ch * TILES + tile;
+                let dst = &mut dst_tile[k_idx * PACK_N..(k_idx + 1) * PACK_N];
+                for lane in 0..PACK_N {
+                    dst[lane] = raw[(out_base + lane) * flat_dim + src_k];
+                }
             }
         }
     }
-    reordered
+    out
+}
+
+fn reorder_linear_out_major(raw: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
+    raw[..out_dim * in_dim].to_vec()
 }
 
 fn affine_from(map: &HashMap<String, Tensor>, prefix: &str) -> Result<Affine> {
@@ -116,8 +201,32 @@ fn affine_from(map: &HashMap<String, Tensor>, prefix: &str) -> Result<Affine> {
     Ok(Affine { scale, shift })
 }
 
-fn gather(map: &HashMap<String, Tensor>, key: &str) -> Result<Vec<f32>> {
-    flat(map.get(key).ok_or_else(|| anyhow!("missing {key}"))?)
+struct SampleScratch {
+    pad_a: Vec<f32>,
+    pad_b: Vec<f32>,
+    branch: Vec<f32>,
+    tapered: Vec<f32>,
+    phi: Vec<f32>,
+    gate: [f32; CHANNELS],
+    mean: [f32; CHANNELS],
+    peak: [f32; CHANNELS],
+    dqn_out: [f32; SLOTS + 1],
+}
+
+impl SampleScratch {
+    fn new() -> Self {
+        Self {
+            pad_a: vec![0.0f32; PADDED_TILES * CHANNELS],
+            pad_b: vec![0.0f32; PADDED_TILES * CHANNELS],
+            branch: vec![0.0f32; TILES * CHANNELS],
+            tapered: vec![0.0f32; TILES * TAIL],
+            phi: vec![0.0f32; HIDDEN_DIM],
+            gate: [0.0f32; CHANNELS],
+            mean: [0.0f32; CHANNELS],
+            peak: [0.0f32; CHANNELS],
+            dqn_out: [0.0f32; SLOTS + 1],
+        }
+    }
 }
 
 impl MortalFast {
@@ -133,45 +242,36 @@ impl MortalFast {
             }
         }
 
-        let stem = reorder_conv(&gather(&map, "encoder.net.0.weight")?, CHANNELS, PLANES, 3);
+        let stem = pack_conv(&gather(&map, "encoder.net.0.weight")?, CHANNELS, PLANES, None);
 
         let mut blocks = Vec::with_capacity(BLOCKS);
         for index in 1..=BLOCKS {
             let prefix = format!("encoder.net.{index}");
             let norm_a = affine_from(&map, &format!("{prefix}.res_unit.0"))?;
             let norm_b = affine_from(&map, &format!("{prefix}.res_unit.3"))?;
-            let conv_a_raw = reorder_conv(
+            let conv_a = pack_conv(
                 &gather(&map, &format!("{prefix}.res_unit.2.weight"))?,
                 CHANNELS,
                 CHANNELS,
-                3,
+                Some(&norm_b.scale),
             );
-            let mut conv_a = conv_a_raw;
-            for out_index in 0..CHANNELS {
-                let factor = norm_b.scale[out_index];
-                for tap in 0..3 {
-                    for in_index in 0..CHANNELS {
-                        conv_a[(tap * CHANNELS + in_index) * CHANNELS + out_index] *= factor;
-                    }
-                }
-            }
-            let conv_a_bias = norm_b.shift.clone();
-            let conv_b = reorder_conv(
+            let conv_a_bias = norm_b.shift;
+            let conv_b = pack_conv(
                 &gather(&map, &format!("{prefix}.res_unit.5.weight"))?,
                 CHANNELS,
                 CHANNELS,
-                3,
+                None,
             );
-            let attention_w0 = reorder_linear(
+            let attention_w0 = reorder_linear_out_major(
                 &gather(&map, &format!("{prefix}.ca.shared_mlp.0.weight"))?,
-                CHANNELS / 16,
+                ATTN_HIDDEN,
                 CHANNELS,
             );
             let attention_b0 = gather(&map, &format!("{prefix}.ca.shared_mlp.0.bias"))?;
-            let attention_w1 = reorder_linear(
+            let attention_w1 = reorder_linear_col_packed(
                 &gather(&map, &format!("{prefix}.ca.shared_mlp.2.weight"))?,
                 CHANNELS,
-                CHANNELS / 16,
+                ATTN_HIDDEN,
             );
             let attention_b1 = gather(&map, &format!("{prefix}.ca.shared_mlp.2.bias"))?;
             blocks.push(FastBlock {
@@ -187,21 +287,15 @@ impl MortalFast {
         }
 
         let tail_norm = affine_from(&map, "encoder.net.41")?;
-        let tail_conv = reorder_conv(&gather(&map, "encoder.net.43.weight")?, TAIL, CHANNELS, 3);
+        let tail_conv = pack_conv(&gather(&map, "encoder.net.43.weight")?, TAIL, CHANNELS, None);
         let tail_conv_bias = gather(&map, "encoder.net.43.bias")?;
-        let tail_linear = reorder_tail_linear(&gather(&map, "encoder.net.46.weight")?);
+        let tail_linear = pack_tail_linear(&gather(&map, "encoder.net.46.weight")?);
         let tail_linear_bias = gather(&map, "encoder.net.46.bias")?;
-        let dqn = reorder_linear(&gather(&map, "dqn.net.weight")?, SLOTS + 1, 1024);
+        let dqn = reorder_linear_out_major(&gather(&map, "dqn.net.weight")?, SLOTS + 1, HIDDEN_DIM);
         let dqn_bias = gather(&map, "dqn.net.bias")?;
 
-        let mut mish_table = Vec::with_capacity(TABLE_SIZE + 1);
-        for index in 0..=TABLE_SIZE {
-            let x = -TABLE_LIMIT + index as f32 / TABLE_STEP;
-            mish_table.push(mish_exact(x));
-        }
-
         Ok(Self {
-            mish_table,
+            simd: SimdLevel::detect(),
             stem,
             blocks,
             tail_norm,
@@ -214,143 +308,228 @@ impl MortalFast {
         })
     }
 
-    fn transpose_input(&self, obs: &[f32], batch: usize) -> Vec<f32> {
-        let rows = batch * TILES;
-        let mut out = vec![0.0f32; rows * PLANES];
-        out.par_chunks_mut(32 * PLANES).enumerate().for_each(|(chunk_index, block)| {
-            let base_row = chunk_index * 32;
-            let rows_here = block.len() / PLANES;
-            for local in 0..rows_here {
-                let row = base_row + local;
-                let tile = row % TILES;
-                let sample = row / TILES;
-                let destination = &mut block[local * PLANES..(local + 1) * PLANES];
-                for plane in 0..PLANES {
-                    destination[plane] = obs[(sample * PLANES + plane) * TILES + tile];
-                }
+    fn transpose_sample(&self, obs_sample: &[f32], padded_out: &mut [f32]) {
+        padded_out[..PLANES].fill(0.0);
+        padded_out[(TILES + 1) * PLANES..PADDED_TILES * PLANES].fill(0.0);
+        for tile in 0..TILES {
+            let dst = &mut padded_out[(tile + 1) * PLANES..(tile + 2) * PLANES];
+            for plane in 0..PLANES {
+                dst[plane] = obs_sample[plane * TILES + tile];
             }
-        });
-        out
-    }
-
-    fn im2col(&self, x: &[f32], rows: usize, channels: usize) -> Vec<f32> {
-        let mut out = vec![0.0f32; rows * 3 * channels];
-        let chunk_rows = 32;
-        out.par_chunks_mut(chunk_rows * 3 * channels).enumerate().for_each(|(chunk_index, block)| {
-            let base_row = chunk_index * chunk_rows;
-            let rows_here = block.len() / (3 * channels);
-            for local in 0..rows_here {
-                let row = base_row + local;
-                let sample = row / TILES;
-                let tile = (row % TILES) as isize;
-                let destination = &mut block[local * 3 * channels..(local + 1) * 3 * channels];
-                for tap in 0..3isize {
-                    let source_tile = tile + tap - 1;
-                    let slot = &mut destination[tap as usize * channels..(tap as usize + 1) * channels];
-                    if source_tile < 0 || source_tile >= TILES as isize {
-                        slot.fill(0.0);
-                    } else {
-                        let source_row = sample * TILES + source_tile as usize;
-                        slot.copy_from_slice(&x[source_row * channels..(source_row + 1) * channels]);
-                    }
-                }
-            }
-        });
-        out
-    }
-
-    fn gemm(&self, a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, k: usize) {
-        let rows_per_tile = 8usize;
-        let depth_panel = k;
-        out.fill(0.0);
-        let mut depth_start = 0usize;
-        while depth_start < k {
-            let depth_count = depth_panel.min(k - depth_start);
-            out.par_chunks_mut(rows_per_tile * n).enumerate().for_each(|(chunk_index, block)| {
-                let base_row = chunk_index * rows_per_tile;
-                let rows_here = block.len() / n;
-                accumulate_tile(a, b, block, base_row, rows_here, n, k, depth_start, depth_count);
-            });
-            depth_start += depth_count;
         }
     }
 
-    fn apply_affine(&self, values: &mut [f32], affine: &Affine, channels: usize) {
-        values.par_chunks_mut(2048).enumerate().for_each(|(chunk_index, block)| {
-            let base = chunk_index * 2048;
-            for (offset, value) in block.iter_mut().enumerate() {
-                let channel = (base + offset) % channels;
-                *value = *value * affine.scale[channel] + affine.shift[channel];
+    fn norm_mish_to_padded(&self, src: &[f32], dst: &mut [f32], affine: &Affine) {
+        dst[..CHANNELS].fill(0.0);
+        dst[(TILES + 1) * CHANNELS..PADDED_TILES * CHANNELS].fill(0.0);
+        let body = &mut dst[CHANNELS..(TILES + 1) * CHANNELS];
+        match self.simd {
+            SimdLevel::Avx512 => {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    norm_mish_avx512(src, body, &affine.scale, &affine.shift, CHANNELS);
+                }
             }
-        });
-    }
-
-    fn add_bias(&self, values: &mut [f32], bias: &[f32], channels: usize) {
-        values.par_chunks_mut(2048).enumerate().for_each(|(chunk_index, block)| {
-            let base = chunk_index * 2048;
-            for (offset, value) in block.iter_mut().enumerate() {
-                let channel = (base + offset) % channels;
-                *value += bias[channel];
+            SimdLevel::Avx2 => {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    norm_mish_avx2(src, body, &affine.scale, &affine.shift, CHANNELS);
+                }
             }
-        });
+            SimdLevel::Scalar => norm_mish_scalar(src, body, &affine.scale, &affine.shift, CHANNELS),
+        }
     }
 
-    fn conv(&self, x: &[f32], rows: usize, in_channels: usize, kernel: &[f32], out_channels: usize) -> Vec<f32> {
-        let columns = self.im2col(x, rows, in_channels);
-        let mut out = vec![0.0f32; rows * out_channels];
-        self.gemm(&columns, kernel, &mut out, rows, out_channels, 3 * in_channels);
-        out
+    fn conv1d_direct(&self, padded_in: &[f32], conv: &PackedConv, out: &mut [f32], epilogue: Epilogue<'_>) {
+        match self.simd {
+            SimdLevel::Avx512 => {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    conv1d_direct_avx512(padded_in, conv, out, epilogue);
+                }
+            }
+            SimdLevel::Avx2 => {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    conv1d_direct_avx2(padded_in, conv, out, epilogue);
+                }
+            }
+            SimdLevel::Scalar => conv1d_direct_scalar(padded_in, conv, out, epilogue),
+        }
     }
 
-    fn channel_gate(&self, values: &[f32], batch: usize, block: &FastBlock) -> Vec<f32> {
-        let hidden = CHANNELS / 16;
-        (0..batch)
-            .into_par_iter()
-            .map(|sample| {
-                let base = sample * TILES;
-                let mut mean = vec![0.0f32; CHANNELS];
-                let mut peak = vec![f32::NEG_INFINITY; CHANNELS];
-                for tile in 0..TILES {
-                    let row = &values[(base + tile) * CHANNELS..(base + tile + 1) * CHANNELS];
-                    for channel in 0..CHANNELS {
-                        let value = row[channel];
-                        mean[channel] += value;
-                        if value > peak[channel] {
-                            peak[channel] = value;
-                        }
+    fn apply_channel_attention(&self, block: &FastBlock, scratch: &mut SampleScratch, hidden: &mut [f32]) {
+        let branch = &scratch.branch;
+        let mean = &mut scratch.mean;
+        let peak = &mut scratch.peak;
+        mean.fill(0.0);
+        peak.fill(f32::NEG_INFINITY);
+        for tile in 0..TILES {
+            let row = &branch[tile * CHANNELS..(tile + 1) * CHANNELS];
+            for ch in 0..CHANNELS {
+                let v = row[ch];
+                mean[ch] += v;
+                if v > peak[ch] {
+                    peak[ch] = v;
+                }
+            }
+        }
+        let inv = 1.0 / TILES as f32;
+        for ch in 0..CHANNELS {
+            mean[ch] *= inv;
+        }
+
+        let mut gate = [0.0f32; CHANNELS];
+        for source in [&*mean, &*peak] {
+            let mut mid = [0.0f32; ATTN_HIDDEN];
+            for unit in 0..ATTN_HIDDEN {
+                let w = &block.attention_w0[unit * CHANNELS..(unit + 1) * CHANNELS];
+                let mut sum = block.attention_b0[unit];
+                for ch in 0..CHANNELS {
+                    sum += w[ch] * source[ch];
+                }
+                mid[unit] = mish_exact(sum);
+            }
+            let mut out_idx = 0usize;
+            for n_tile in 0..(CHANNELS / PACK_N) {
+                let tile_w = &block.attention_w1[n_tile * ATTN_HIDDEN * PACK_N..(n_tile + 1) * ATTN_HIDDEN * PACK_N];
+                for lane in 0..PACK_N {
+                    let mut sum = block.attention_b1[out_idx + lane];
+                    for unit in 0..ATTN_HIDDEN {
+                        sum += tile_w[unit * PACK_N + lane] * mid[unit];
                     }
+                    gate[out_idx + lane] += sum;
                 }
-                let factor = 1.0 / TILES as f32;
-                for channel in 0..CHANNELS {
-                    mean[channel] *= factor;
+                out_idx += PACK_N;
+            }
+        }
+        for ch in 0..CHANNELS {
+            gate[ch] = sigmoid_scalar(gate[ch]);
+        }
+        scratch.gate = gate;
+
+        for tile in 0..TILES {
+            let h_row = &mut hidden[tile * CHANNELS..(tile + 1) * CHANNELS];
+            let b_row = &branch[tile * CHANNELS..(tile + 1) * CHANNELS];
+            for ch in 0..CHANNELS {
+                h_row[ch] += b_row[ch] * gate[ch];
+            }
+        }
+    }
+
+    fn run_block_for_sample(
+        &self,
+        block: &FastBlock,
+        hidden: &mut [f32],
+        scratch: &mut SampleScratch,
+        probe: Option<&mut FastProbe>,
+    ) {
+        self.norm_mish_to_padded(hidden, &mut scratch.pad_a, &block.norm_a);
+        scratch.pad_b[..CHANNELS].fill(0.0);
+        scratch.pad_b[(TILES + 1) * CHANNELS..PADDED_TILES * CHANNELS].fill(0.0);
+        self.conv1d_direct(
+            &scratch.pad_a,
+            &block.conv_a,
+            &mut scratch.pad_b[CHANNELS..(TILES + 1) * CHANNELS],
+            Epilogue::BiasMish(&block.conv_a_bias),
+        );
+        self.conv1d_direct(
+            &scratch.pad_b,
+            &block.conv_b,
+            &mut scratch.branch,
+            Epilogue::None,
+        );
+        if let Some(p) = probe {
+            p.resunit1.copy_from_slice(&scratch.branch);
+            self.apply_channel_attention(block, scratch, hidden);
+            p.gate1.copy_from_slice(&scratch.gate);
+            for tile in 0..TILES {
+                for ch in 0..CHANNELS {
+                    let idx = tile * CHANNELS + ch;
+                    p.ca1[idx] = scratch.branch[idx] * scratch.gate[ch];
                 }
-                let mut gate = vec![0.0f32; CHANNELS];
-                for source in [&mean, &peak] {
-                    let mut first = vec![0.0f32; hidden];
-                    for unit in 0..hidden {
-                        let mut sum = block.attention_b0[unit];
-                        for channel in 0..CHANNELS {
-                            sum += block.attention_w0[channel * hidden + unit] * source[channel];
-                        }
-                        first[unit] = mish_table_lookup(&self.mish_table, sum);
-                    }
-                    for channel in 0..CHANNELS {
-                        let mut sum = block.attention_b1[channel];
-                        for unit in 0..hidden {
-                            sum += block.attention_w1[unit * CHANNELS + channel] * first[unit];
-                        }
-                        gate[channel] += sum;
-                    }
+            }
+            p.block1.copy_from_slice(hidden);
+        } else {
+            self.apply_channel_attention(block, scratch, hidden);
+        }
+    }
+
+    fn run_tail_for_sample(
+        &self,
+        hidden: &[f32],
+        mask: &[f32],
+        scratch: &mut SampleScratch,
+        q_out: &mut [f32],
+    ) {
+        self.norm_mish_to_padded(hidden, &mut scratch.pad_a, &self.tail_norm);
+        self.conv1d_direct(
+            &scratch.pad_a,
+            &self.tail_conv,
+            &mut scratch.tapered,
+            Epilogue::BiasMish(&self.tail_conv_bias),
+        );
+        let flat_dim = TAIL * TILES;
+        match self.simd {
+            SimdLevel::Avx512 => {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    gemv_packed_bias_mish_avx512(
+                        &scratch.tapered,
+                        &self.tail_linear,
+                        &self.tail_linear_bias,
+                        &mut scratch.phi,
+                        flat_dim,
+                        HIDDEN_DIM,
+                    );
                 }
-                for channel in 0..CHANNELS {
-                    gate[channel] = sigmoid_scalar(gate[channel]);
+            }
+            SimdLevel::Avx2 => {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    gemv_packed_bias_mish_avx2(
+                        &scratch.tapered,
+                        &self.tail_linear,
+                        &self.tail_linear_bias,
+                        &mut scratch.phi,
+                        flat_dim,
+                        HIDDEN_DIM,
+                    );
                 }
-                gate
-            })
-            .collect::<Vec<Vec<f32>>>()
-            .into_iter()
-            .flatten()
-            .collect()
+            }
+            SimdLevel::Scalar => gemv_packed_bias_mish_scalar(
+                &scratch.tapered,
+                &self.tail_linear,
+                &self.tail_linear_bias,
+                &mut scratch.phi,
+                flat_dim,
+                HIDDEN_DIM,
+            ),
+        }
+
+        for out_idx in 0..(SLOTS + 1) {
+            let row = &self.dqn[out_idx * HIDDEN_DIM..(out_idx + 1) * HIDDEN_DIM];
+            scratch.dqn_out[out_idx] =
+                self.dqn_bias[out_idx] + dot_product(row, &scratch.phi, self.simd);
+        }
+
+        let value = scratch.dqn_out[0];
+        let mut legal_sum = 0.0f32;
+        let mut legal_count = 0.0f32;
+        for slot in 0..SLOTS {
+            if mask[slot] > 0.0 {
+                legal_sum += scratch.dqn_out[1 + slot];
+                legal_count += 1.0;
+            }
+        }
+        let legal_mean = legal_sum / legal_count.max(1.0);
+        for slot in 0..SLOTS {
+            q_out[slot] = if mask[slot] > 0.0 {
+                value + scratch.dqn_out[1 + slot] - legal_mean
+            } else {
+                -1e30
+            };
+        }
     }
 
     pub fn q_values(&self, obs: &[f32], mask: &[f32], batch: usize) -> Result<Vec<f32>> {
@@ -367,117 +546,129 @@ impl MortalFast {
     ) -> Result<(FastProbe, Vec<f32>)> {
         anyhow::ensure!(obs.len() == batch * PLANES * TILES, "observation shape mismatch");
         anyhow::ensure!(mask.len() == batch * SLOTS, "mask shape mismatch");
-        let rows = batch * TILES;
-        let mut hidden = self.transpose_input(obs, batch);
-        hidden = self.conv(&hidden, rows, PLANES, &self.stem, CHANNELS);
+
+        let sample_act = TILES * CHANNELS;
+        let mut hiddens = vec![0.0f32; batch * sample_act];
+        let mut q = vec![0.0f32; batch * SLOTS];
+
+        if !probe && batch < PARALLEL_SAMPLE_THRESHOLD {
+            let mut stem_pad = vec![0.0f32; PADDED_TILES * PLANES];
+            let mut scratch = SampleScratch::new();
+            for sample in 0..batch {
+                let obs_slice = &obs[sample * PLANES * TILES..(sample + 1) * PLANES * TILES];
+                let h_slice = &mut hiddens[sample * sample_act..(sample + 1) * sample_act];
+                self.transpose_sample(obs_slice, &mut stem_pad);
+                self.conv1d_direct(&stem_pad, &self.stem, h_slice, Epilogue::None);
+                for block in &self.blocks {
+                    self.run_block_for_sample(block, h_slice, &mut scratch, None);
+                }
+                let mask_slice = &mask[sample * SLOTS..(sample + 1) * SLOTS];
+                let q_slice = &mut q[sample * SLOTS..(sample + 1) * SLOTS];
+                self.run_tail_for_sample(h_slice, mask_slice, &mut scratch, q_slice);
+            }
+            return Ok((FastProbe::default(), q));
+        }
+
         let mut report = FastProbe::default();
         if probe {
-            report.stem = hidden.clone();
+            report.stem = vec![0.0f32; batch * sample_act];
+            report.resunit1 = vec![0.0f32; batch * sample_act];
+            report.gate1 = vec![0.0f32; batch * CHANNELS];
+            report.ca1 = vec![0.0f32; batch * sample_act];
+            report.block1 = vec![0.0f32; batch * sample_act];
+            report.phi = vec![0.0f32; batch * HIDDEN_DIM];
+        }
+
+        hiddens
+            .par_chunks_mut(sample_act)
+            .enumerate()
+            .for_each_init(
+                || vec![0.0f32; PADDED_TILES * PLANES],
+                |stem_pad, (sample, h_slice)| {
+                    let obs_slice = &obs[sample * PLANES * TILES..(sample + 1) * PLANES * TILES];
+                    self.transpose_sample(obs_slice, stem_pad);
+                    self.conv1d_direct(stem_pad, &self.stem, h_slice, Epilogue::None);
+                },
+            );
+
+        if probe {
+            report.stem.copy_from_slice(&hiddens);
         }
 
         for (block_index, block) in self.blocks.iter().enumerate() {
-            let first = probe && block_index == 0;
-            let current = &hidden;
-            let mut branch = current.clone();
-            self.apply_affine(&mut branch, &block.norm_a, CHANNELS);
-            let table = &self.mish_table;
-            branch.par_iter_mut().for_each(|value| *value = mish_table_lookup(table, *value));
-            let mut projected = self.conv(&branch, rows, CHANNELS, &block.conv_a, CHANNELS);
-            self.add_bias(&mut projected, &block.conv_a_bias, CHANNELS);
-            projected.par_iter_mut().for_each(|value| *value = mish_table_lookup(table, *value));
-            let mut second = self.conv(&projected, rows, CHANNELS, &block.conv_b, CHANNELS);
-            if first {
-                report.resunit1 = second.clone();
-            }
-            let gate = self.channel_gate(&second, batch, block);
-            if first {
-                report.gate1 = gate.clone();
-            }
-            let rows_per_sample = TILES * CHANNELS;
-            second.par_chunks_mut(2048).enumerate().for_each(|(chunk_index, chunk)| {
-                let base = chunk_index * 2048;
-                for (offset, value) in chunk.iter_mut().enumerate() {
-                    let flat_index = base + offset;
-                    let channel = flat_index % CHANNELS;
-                    let sample = flat_index / rows_per_sample;
-                    *value *= gate[sample * CHANNELS + channel];
+            if probe && block_index == 0 {
+                let mut scratch = SampleScratch::new();
+                let mut first_probe = FastProbe {
+                    resunit1: vec![0.0f32; sample_act],
+                    gate1: vec![0.0f32; CHANNELS],
+                    ca1: vec![0.0f32; sample_act],
+                    block1: vec![0.0f32; sample_act],
+                    ..FastProbe::default()
+                };
+                for sample in 0..batch {
+                    let h_slice = &mut hiddens[sample * sample_act..(sample + 1) * sample_act];
+                    self.run_block_for_sample(block, h_slice, &mut scratch, Some(&mut first_probe));
+                    report.resunit1[sample * sample_act..(sample + 1) * sample_act]
+                        .copy_from_slice(&first_probe.resunit1);
+                    report.gate1[sample * CHANNELS..(sample + 1) * CHANNELS]
+                        .copy_from_slice(&first_probe.gate1);
+                    report.ca1[sample * sample_act..(sample + 1) * sample_act]
+                        .copy_from_slice(&first_probe.ca1);
+                    report.block1[sample * sample_act..(sample + 1) * sample_act]
+                        .copy_from_slice(&first_probe.block1);
                 }
-            });
-            if first {
-                report.ca1 = second.clone();
+            } else {
+                hiddens.par_chunks_mut(sample_act).for_each_init(
+                    SampleScratch::new,
+                    |scratch, h_slice| {
+                        self.run_block_for_sample(block, h_slice, scratch, None);
+                    },
+                );
             }
-            let merged: Vec<f32> = current.iter().zip(second.iter()).map(|(a, b)| a + b).collect();
-            if first {
-                report.block1 = merged.clone();
-            }
-            hidden = merged;
         }
-
-        let mut tail = hidden;
-        self.apply_affine(&mut tail, &self.tail_norm, CHANNELS);
-        let tail_table = &self.mish_table;
-        tail.par_iter_mut().for_each(|value| *value = mish_table_lookup(tail_table, *value));
-        let mut tapered = self.conv(&tail, rows, CHANNELS, &self.tail_conv, TAIL);
-        self.add_bias(&mut tapered, &self.tail_conv_bias, TAIL);
-        tapered.par_iter_mut().for_each(|value| *value = mish_table_lookup(tail_table, *value));
-
-        let flat_dim = TAIL * TILES;
-        let mut phi = vec![0.0f32; batch * 1024];
-        self.gemm(&tapered, &self.tail_linear, &mut phi, batch, 1024, flat_dim);
-        phi.par_chunks_mut(2048).enumerate().for_each(|(chunk_index, block)| {
-            let base = chunk_index * 2048;
-            for (offset, value) in block.iter_mut().enumerate() {
-                let index = (base + offset) % 1024;
-                *value = mish_table_lookup(&self.mish_table, *value + self.tail_linear_bias[index]);
-            }
-        });
 
         if probe {
-            report.phi = phi.clone();
+            let mut scratch = SampleScratch::new();
+            for sample in 0..batch {
+                let h_slice = &hiddens[sample * sample_act..(sample + 1) * sample_act];
+                let mask_slice = &mask[sample * SLOTS..(sample + 1) * SLOTS];
+                let q_slice = &mut q[sample * SLOTS..(sample + 1) * SLOTS];
+                self.run_tail_for_sample(h_slice, mask_slice, &mut scratch, q_slice);
+                report.phi[sample * HIDDEN_DIM..(sample + 1) * HIDDEN_DIM]
+                    .copy_from_slice(&scratch.phi);
+            }
+        } else {
+            q.par_chunks_mut(SLOTS).enumerate().for_each_init(
+                SampleScratch::new,
+                |scratch, (sample, q_slice)| {
+                    let h_slice = &hiddens[sample * sample_act..(sample + 1) * sample_act];
+                    let mask_slice = &mask[sample * SLOTS..(sample + 1) * SLOTS];
+                    self.run_tail_for_sample(h_slice, mask_slice, scratch, q_slice);
+                },
+            );
         }
-        let mut output = vec![0.0f32; batch * (SLOTS + 1)];
-        self.gemm(&phi, &self.dqn, &mut output, batch, SLOTS + 1, 1024);
-        output.par_chunks_mut(SLOTS + 1).enumerate().for_each(|(sample, row)| {
-            for (index, value) in row.iter_mut().enumerate() {
-                *value += self.dqn_bias[index];
-            }
-            let value = row[0];
-            let mut legal_sum = 0.0f32;
-            let mut legal_count = 0.0f32;
-            for slot in 0..SLOTS {
-                if mask[sample * SLOTS + slot] > 0.0 {
-                    legal_sum += row[1 + slot];
-                    legal_count += 1.0;
-                }
-            }
-            let legal_mean = legal_sum / legal_count.max(1.0);
-            for slot in 0..SLOTS {
-                row[1 + slot] = if mask[sample * SLOTS + slot] > 0.0 {
-                    value + row[1 + slot] - legal_mean
-                } else {
-                    -1e30
-                };
-            }
-        });
 
-        let mut q = vec![0.0f32; batch * SLOTS];
-        q.par_chunks_mut(SLOTS).enumerate().for_each(|(sample, row)| {
-            for slot in 0..SLOTS {
-                row[slot] = output[sample * (SLOTS + 1) + 1 + slot];
-            }
-        });
         Ok((report, q))
     }
 
     pub fn time_convolutions(&self, rows: usize, repetitions: usize) -> f64 {
-        let x = vec![0.5f32; rows * CHANNELS];
-        let kernel = &self.blocks[0].conv_b;
-        let mut sink = Vec::new();
-        let started = std::time::Instant::now();
+        let batch = (rows / TILES).max(1);
+        let sample_act = TILES * CHANNELS;
+        let conv = &self.blocks[0].conv_b;
+        let input = vec![0.5f32; batch * PADDED_TILES * CHANNELS];
+        let mut output = vec![0.0f32; batch * sample_act];
+        let started = Instant::now();
         for _ in 0..repetitions {
-            sink = self.conv(&x, rows, CHANNELS, kernel, CHANNELS);
+            output
+                .par_chunks_mut(sample_act)
+                .enumerate()
+                .for_each(|(sample, out_slice)| {
+                    let in_slice =
+                        &input[sample * PADDED_TILES * CHANNELS..(sample + 1) * PADDED_TILES * CHANNELS];
+                    self.conv1d_direct(in_slice, conv, out_slice, Epilogue::None);
+                });
         }
-        std::hint::black_box(&sink);
+        std::hint::black_box(&output);
         started.elapsed().as_secs_f64()
     }
 
@@ -498,24 +689,14 @@ impl MortalFast {
 
 #[inline]
 fn mish_exact(value: f32) -> f32 {
-    let softplus = value.max(0.0) + ((-value.abs()).exp() + 1.0).ln();
-    value * softplus.tanh()
-}
-
-#[inline]
-fn mish_table_lookup(table: &[f32], value: f32) -> f32 {
-    if value >= TABLE_LIMIT {
+    if value >= 16.0 {
         return value;
     }
-    if value <= -TABLE_LIMIT {
-        return mish_exact(value);
+    if value <= -16.0 {
+        return 0.0;
     }
-    let position = (value + TABLE_LIMIT) * TABLE_STEP;
-    let index = position as usize;
-    let fraction = position - index as f32;
-    let left = table[index];
-    let right = table[index + 1];
-    left + fraction * (right - left)
+    let softplus = value.max(0.0) + ((-value.abs()).exp() + 1.0).ln();
+    value * softplus.tanh()
 }
 
 #[inline]
@@ -523,174 +704,618 @@ fn sigmoid_scalar(value: f32) -> f32 {
     1.0 / (1.0 + (-value).exp())
 }
 
-fn accumulate_tile(
-    a: &[f32],
-    b: &[f32],
-    block: &mut [f32],
-    base_row: usize,
-    rows_here: usize,
-    n: usize,
-    k: usize,
-    depth_start: usize,
-    depth_count: usize,
-) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if rows_here == 8
-            && std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
+fn dot_product(a: &[f32], b: &[f32], simd: SimdLevel) -> f32 {
+    match simd {
+        SimdLevel::Avx512 => {
+            #[cfg(target_arch = "x86_64")]
             unsafe {
-                accumulate_eight_rows_avx2(a, b, block, base_row, n, k, depth_start, depth_count)
-            };
-            return;
+                return dot_product_avx512(a, b);
+            }
         }
+        SimdLevel::Avx2 => {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                return dot_product_avx2(a, b);
+            }
+        }
+        SimdLevel::Scalar => {}
     }
-    accumulate_tile_scalar(a, b, block, base_row, rows_here, n, k, depth_start, depth_count);
+    let mut sum = 0.0f32;
+    for i in 0..a.len() {
+        sum += a[i] * b[i];
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_product_avx512(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::{_mm512_fmadd_ps, _mm512_loadu_ps, _mm512_reduce_add_ps, _mm512_setzero_ps};
+    let len = a.len();
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= len {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a.as_ptr().add(i)), _mm512_loadu_ps(b.as_ptr().add(i)), acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a.as_ptr().add(i + 16)), _mm512_loadu_ps(b.as_ptr().add(i + 16)), acc1);
+        i += 32;
+    }
+    let mut sum = _mm512_reduce_add_ps(std::arch::x86_64::_mm512_add_ps(acc0, acc1));
+    while i < len {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn accumulate_eight_rows_avx2(
-    a: &[f32],
-    b: &[f32],
-    block: &mut [f32],
-    base_row: usize,
-    n: usize,
-    k: usize,
-    depth_start: usize,
-    depth_count: usize,
-) {
-    use std::arch::x86_64::{
-        _mm256_broadcast_ss, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_storeu_ps,
-    };
-    let a_ptr = a.as_ptr();
-    let b_ptr = b.as_ptr();
-    let out_ptr = block.as_mut_ptr();
-    let depth_end = depth_start + depth_count;
-    let mut column = 0usize;
-    while column + 8 <= n {
-        let mut acc0 = _mm256_loadu_ps(out_ptr.add(column));
-        let mut acc1 = _mm256_loadu_ps(out_ptr.add(n + column));
-        let mut acc2 = _mm256_loadu_ps(out_ptr.add(2 * n + column));
-        let mut acc3 = _mm256_loadu_ps(out_ptr.add(3 * n + column));
-        let mut acc4 = _mm256_loadu_ps(out_ptr.add(4 * n + column));
-        let mut acc5 = _mm256_loadu_ps(out_ptr.add(5 * n + column));
-        let mut acc6 = _mm256_loadu_ps(out_ptr.add(6 * n + column));
-        let mut acc7 = _mm256_loadu_ps(out_ptr.add(7 * n + column));
-        for depth in depth_start..depth_end {
-            let source = _mm256_loadu_ps(b_ptr.add(depth * n + column));
-            acc0 = _mm256_fmadd_ps(
-                _mm256_broadcast_ss(&*a_ptr.add((base_row) * k + depth)),
-                source,
-                acc0,
-            );
-            acc1 = _mm256_fmadd_ps(
-                _mm256_broadcast_ss(&*a_ptr.add((base_row + 1) * k + depth)),
-                source,
-                acc1,
-            );
-            acc2 = _mm256_fmadd_ps(
-                _mm256_broadcast_ss(&*a_ptr.add((base_row + 2) * k + depth)),
-                source,
-                acc2,
-            );
-            acc3 = _mm256_fmadd_ps(
-                _mm256_broadcast_ss(&*a_ptr.add((base_row + 3) * k + depth)),
-                source,
-                acc3,
-            );
-            acc4 = _mm256_fmadd_ps(
-                _mm256_broadcast_ss(&*a_ptr.add((base_row + 4) * k + depth)),
-                source,
-                acc4,
-            );
-            acc5 = _mm256_fmadd_ps(
-                _mm256_broadcast_ss(&*a_ptr.add((base_row + 5) * k + depth)),
-                source,
-                acc5,
-            );
-            acc6 = _mm256_fmadd_ps(
-                _mm256_broadcast_ss(&*a_ptr.add((base_row + 6) * k + depth)),
-                source,
-                acc6,
-            );
-            acc7 = _mm256_fmadd_ps(
-                _mm256_broadcast_ss(&*a_ptr.add((base_row + 7) * k + depth)),
-                source,
-                acc7,
-            );
-        }
-        _mm256_storeu_ps(out_ptr.add(column), acc0);
-        _mm256_storeu_ps(out_ptr.add(n + column), acc1);
-        _mm256_storeu_ps(out_ptr.add(2 * n + column), acc2);
-        _mm256_storeu_ps(out_ptr.add(3 * n + column), acc3);
-        _mm256_storeu_ps(out_ptr.add(4 * n + column), acc4);
-        _mm256_storeu_ps(out_ptr.add(5 * n + column), acc5);
-        _mm256_storeu_ps(out_ptr.add(6 * n + column), acc6);
-        _mm256_storeu_ps(out_ptr.add(7 * n + column), acc7);
-        column += 8;
+unsafe fn dot_product_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::{_mm256_add_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps};
+    let len = a.len();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a.as_ptr().add(i)), _mm256_loadu_ps(b.as_ptr().add(i)), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a.as_ptr().add(i + 8)), _mm256_loadu_ps(b.as_ptr().add(i + 8)), acc1);
+        i += 16;
     }
-    while column < n {
-        for row in 0..8 {
-            let a_row = &a[(base_row + row) * k..(base_row + row + 1) * k];
-            let mut acc = block[row * n + column];
-            for depth in depth_start..depth_end {
-                acc += a_row[depth] * b[depth * n + column];
-            }
-            block[row * n + column] = acc;
+    let mut buf = [0.0f32; 8];
+    _mm256_storeu_ps(buf.as_mut_ptr(), _mm256_add_ps(acc0, acc1));
+    let mut sum = buf.iter().sum::<f32>();
+    while i < len {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+fn norm_mish_scalar(src: &[f32], dst: &mut [f32], scale: &[f32], shift: &[f32], channels: usize) {
+    for tile in 0..TILES {
+        let base = tile * channels;
+        for ch in 0..channels {
+            dst[base + ch] = mish_exact(src[base + ch] * scale[ch] + shift[ch]);
         }
-        column += 1;
     }
 }
 
-fn accumulate_tile_scalar(
-    a: &[f32],
-    b: &[f32],
-    block: &mut [f32],
-    base_row: usize,
-    rows_here: usize,
-    n: usize,
-    k: usize,
-    depth_start: usize,
-    depth_count: usize,
-) {
-    let depth_end = depth_start + depth_count;
-    let mut column = 0usize;
-    while column + 4 <= n {
-        let mut acc = [[0.0f32; 4]; 8];
-        for row in 0..rows_here {
-            for lane in 0..4 {
-                acc[row][lane] = block[row * n + column + lane];
-            }
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn mish_vec_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let sign_mask = _mm256_set1_ps(-0.0);
+    let abs_x = _mm256_andnot_ps(sign_mask, x);
+    let neg_abs = _mm256_sub_ps(zero, abs_x);
+    let t = _mm256_max_ps(neg_abs, _mm256_set1_ps(-80.0));
+    let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+    let r = _mm256_mul_ps(t, log2e);
+    let k_f = _mm256_round_ps(r, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    let f = _mm256_sub_ps(r, k_f);
+    let mut p = _mm256_set1_ps(0.00015403530);
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.0013333558));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.009618129));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.05550411));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.2402265));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.6931472));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(1.0));
+    let k_i = _mm256_cvtps_epi32(k_f);
+    let exp_bits = _mm256_slli_epi32(_mm256_add_epi32(k_i, _mm256_set1_epi32(127)), 23);
+    let scale = _mm256_castsi256_ps(exp_bits);
+    let u = _mm256_mul_ps(p, scale);
+    let two_u = _mm256_add_ps(u, u);
+    let u2 = _mm256_mul_ps(u, u);
+    let one = _mm256_set1_ps(1.0);
+    let two = _mm256_set1_ps(2.0);
+    let two_u2 = _mm256_add_ps(u2, u2);
+    let num_pos = _mm256_add_ps(one, two_u);
+    let den_pos = _mm256_add_ps(num_pos, two_u2);
+    let num_neg = _mm256_add_ps(u2, two_u);
+    let den_neg = _mm256_add_ps(num_neg, two);
+    let is_neg = _mm256_cmp_ps(x, zero, _CMP_LT_OQ);
+    let num = _mm256_blendv_ps(num_pos, num_neg, is_neg);
+    let den = _mm256_blendv_ps(den_pos, den_neg, is_neg);
+    _mm256_mul_ps(x, _mm256_div_ps(num, den))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn mish_vec_avx512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let zero = _mm512_setzero_ps();
+    let abs_x = _mm512_abs_ps(x);
+    let neg_abs = _mm512_sub_ps(zero, abs_x);
+    let t = _mm512_max_ps(neg_abs, _mm512_set1_ps(-80.0));
+    let log2e = _mm512_set1_ps(std::f32::consts::LOG2_E);
+    let r = _mm512_mul_ps(t, log2e);
+    let k_f = _mm512_roundscale_ps(r, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    let f = _mm512_sub_ps(r, k_f);
+    let mut p = _mm512_set1_ps(0.00015403530);
+    p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(0.0013333558));
+    p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(0.009618129));
+    p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(0.05550411));
+    p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(0.2402265));
+    p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(0.6931472));
+    p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(1.0));
+    let k_i = _mm512_cvtps_epi32(k_f);
+    let exp_bits = _mm512_slli_epi32(_mm512_add_epi32(k_i, _mm512_set1_epi32(127)), 23);
+    let scale = _mm512_castsi512_ps(exp_bits);
+    let u = _mm512_mul_ps(p, scale);
+    let two_u = _mm512_add_ps(u, u);
+    let u2 = _mm512_mul_ps(u, u);
+    let one = _mm512_set1_ps(1.0);
+    let two = _mm512_set1_ps(2.0);
+    let two_u2 = _mm512_add_ps(u2, u2);
+    let num_pos = _mm512_add_ps(one, two_u);
+    let den_pos = _mm512_add_ps(num_pos, two_u2);
+    let num_neg = _mm512_add_ps(u2, two_u);
+    let den_neg = _mm512_add_ps(num_neg, two);
+    let is_neg = _mm512_cmp_ps_mask(x, zero, _CMP_LT_OQ);
+    let num = _mm512_mask_blend_ps(is_neg, num_pos, num_neg);
+    let den = _mm512_mask_blend_ps(is_neg, den_pos, den_neg);
+    _mm512_mul_ps(x, _mm512_div_ps(num, den))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn norm_mish_avx2(src: &[f32], dst: &mut [f32], scale: &[f32], shift: &[f32], channels: usize) {
+    use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_storeu_ps};
+    for tile in 0..TILES {
+        let base = tile * channels;
+        let mut ch = 0usize;
+        while ch + 8 <= channels {
+            let x = _mm256_loadu_ps(src.as_ptr().add(base + ch));
+            let s = _mm256_loadu_ps(scale.as_ptr().add(ch));
+            let b = _mm256_loadu_ps(shift.as_ptr().add(ch));
+            let y = mish_vec_avx2(_mm256_fmadd_ps(x, s, b));
+            _mm256_storeu_ps(dst.as_mut_ptr().add(base + ch), y);
+            ch += 8;
         }
-        for depth in depth_start..depth_end {
-            let source = &b[depth * n + column..depth * n + column + 4];
-            for row in 0..rows_here {
-                let weight = a[(base_row + row) * k + depth];
-                acc[row][0] += weight * source[0];
-                acc[row][1] += weight * source[1];
-                acc[row][2] += weight * source[2];
-                acc[row][3] += weight * source[3];
-            }
+        while ch < channels {
+            dst[base + ch] = mish_exact(src[base + ch] * scale[ch] + shift[ch]);
+            ch += 1;
         }
-        for row in 0..rows_here {
-            let target = &mut block[row * n + column..row * n + column + 4];
-            for lane in 0..4 {
-                target[lane] = acc[row][lane];
-            }
-        }
-        column += 4;
     }
-    while column < n {
-        for row in 0..rows_here {
-            let a_row = &a[(base_row + row) * k..(base_row + row + 1) * k];
-            let mut acc = block[row * n + column];
-            for depth in depth_start..depth_end {
-                acc += a_row[depth] * b[depth * n + column];
-            }
-            block[row * n + column] = acc;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn norm_mish_avx512(src: &[f32], dst: &mut [f32], scale: &[f32], shift: &[f32], channels: usize) {
+    use std::arch::x86_64::{_mm512_fmadd_ps, _mm512_loadu_ps, _mm512_storeu_ps};
+    for tile in 0..TILES {
+        let base = tile * channels;
+        let mut ch = 0usize;
+        while ch + 16 <= channels {
+            let x = _mm512_loadu_ps(src.as_ptr().add(base + ch));
+            let s = _mm512_loadu_ps(scale.as_ptr().add(ch));
+            let b = _mm512_loadu_ps(shift.as_ptr().add(ch));
+            let y = mish_vec_avx512(_mm512_fmadd_ps(x, s, b));
+            _mm512_storeu_ps(dst.as_mut_ptr().add(base + ch), y);
+            ch += 16;
         }
-        column += 1;
+        while ch < channels {
+            dst[base + ch] = mish_exact(src[base + ch] * scale[ch] + shift[ch]);
+            ch += 1;
+        }
+    }
+}
+
+fn conv1d_direct_scalar(padded_in: &[f32], conv: &PackedConv, out: &mut [f32], epilogue: Epilogue<'_>) {
+    let in_ch = conv.in_channels;
+    let out_ch = conv.out_channels;
+    let n_tiles = out_ch / PACK_N;
+    let k_total = 3 * in_ch;
+    for n_tile in 0..n_tiles {
+        let out_base = n_tile * PACK_N;
+        let w_tile = &conv.weights[n_tile * k_total * PACK_N..(n_tile + 1) * k_total * PACK_N];
+        for t in 0..TILES {
+            let mut acc = [0.0f32; PACK_N];
+            for tap in 0..3 {
+                let in_row = &padded_in[(t + tap) * in_ch..(t + tap + 1) * in_ch];
+                let w_tap = &w_tile[tap * in_ch * PACK_N..(tap + 1) * in_ch * PACK_N];
+                for c in 0..in_ch {
+                    let a = in_row[c];
+                    let w = &w_tap[c * PACK_N..(c + 1) * PACK_N];
+                    for lane in 0..PACK_N {
+                        acc[lane] += a * w[lane];
+                    }
+                }
+            }
+            let dst = &mut out[t * out_ch + out_base..t * out_ch + out_base + PACK_N];
+            match epilogue {
+                Epilogue::None => dst.copy_from_slice(&acc),
+                Epilogue::BiasMish(bias) => {
+                    let b = &bias[out_base..out_base + PACK_N];
+                    for lane in 0..PACK_N {
+                        dst[lane] = mish_exact(acc[lane] + b[lane]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn conv1d_direct_avx2(padded_in: &[f32], conv: &PackedConv, out: &mut [f32], epilogue: Epilogue<'_>) {
+    use std::arch::x86_64::*;
+    let in_ch = conv.in_channels;
+    let out_ch = conv.out_channels;
+    let n_tiles = out_ch / PACK_N;
+    let k_total = 3 * in_ch;
+    let in_ptr = padded_in.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+
+    for n_tile in 0..n_tiles {
+        let out_base = n_tile * PACK_N;
+        let w_tile = conv.weights.as_ptr().add(n_tile * k_total * PACK_N);
+        for half in 0..2usize {
+            let col_off = out_base + half * 16;
+            let w_col = half * 16;
+            let mut t = 0usize;
+            while t + 6 <= TILES {
+                let mut a00 = _mm256_setzero_ps();
+                let mut a01 = _mm256_setzero_ps();
+                let mut a10 = _mm256_setzero_ps();
+                let mut a11 = _mm256_setzero_ps();
+                let mut a20 = _mm256_setzero_ps();
+                let mut a21 = _mm256_setzero_ps();
+                let mut a30 = _mm256_setzero_ps();
+                let mut a31 = _mm256_setzero_ps();
+                let mut a40 = _mm256_setzero_ps();
+                let mut a41 = _mm256_setzero_ps();
+                let mut a50 = _mm256_setzero_ps();
+                let mut a51 = _mm256_setzero_ps();
+                for tap in 0..3usize {
+                    let row_base = in_ptr.add((t + tap) * in_ch);
+                    let w_tap = w_tile.add(tap * in_ch * PACK_N + w_col);
+                    for c in 0..in_ch {
+                        let w_ptr = w_tap.add(c * PACK_N);
+                        let b0 = _mm256_loadu_ps(w_ptr);
+                        let b1 = _mm256_loadu_ps(w_ptr.add(8));
+                        let v0 = _mm256_broadcast_ss(&*row_base.add(c));
+                        let v1 = _mm256_broadcast_ss(&*row_base.add(in_ch + c));
+                        let v2 = _mm256_broadcast_ss(&*row_base.add(2 * in_ch + c));
+                        let v3 = _mm256_broadcast_ss(&*row_base.add(3 * in_ch + c));
+                        let v4 = _mm256_broadcast_ss(&*row_base.add(4 * in_ch + c));
+                        let v5 = _mm256_broadcast_ss(&*row_base.add(5 * in_ch + c));
+                        a00 = _mm256_fmadd_ps(v0, b0, a00);
+                        a01 = _mm256_fmadd_ps(v0, b1, a01);
+                        a10 = _mm256_fmadd_ps(v1, b0, a10);
+                        a11 = _mm256_fmadd_ps(v1, b1, a11);
+                        a20 = _mm256_fmadd_ps(v2, b0, a20);
+                        a21 = _mm256_fmadd_ps(v2, b1, a21);
+                        a30 = _mm256_fmadd_ps(v3, b0, a30);
+                        a31 = _mm256_fmadd_ps(v3, b1, a31);
+                        a40 = _mm256_fmadd_ps(v4, b0, a40);
+                        a41 = _mm256_fmadd_ps(v4, b1, a41);
+                        a50 = _mm256_fmadd_ps(v5, b0, a50);
+                        a51 = _mm256_fmadd_ps(v5, b1, a51);
+                    }
+                }
+                match epilogue {
+                    Epilogue::None => {}
+                    Epilogue::BiasMish(bias) => {
+                        let b0 = _mm256_loadu_ps(bias.as_ptr().add(col_off));
+                        let b1 = _mm256_loadu_ps(bias.as_ptr().add(col_off + 8));
+                        a00 = mish_vec_avx2(_mm256_add_ps(a00, b0));
+                        a01 = mish_vec_avx2(_mm256_add_ps(a01, b1));
+                        a10 = mish_vec_avx2(_mm256_add_ps(a10, b0));
+                        a11 = mish_vec_avx2(_mm256_add_ps(a11, b1));
+                        a20 = mish_vec_avx2(_mm256_add_ps(a20, b0));
+                        a21 = mish_vec_avx2(_mm256_add_ps(a21, b1));
+                        a30 = mish_vec_avx2(_mm256_add_ps(a30, b0));
+                        a31 = mish_vec_avx2(_mm256_add_ps(a31, b1));
+                        a40 = mish_vec_avx2(_mm256_add_ps(a40, b0));
+                        a41 = mish_vec_avx2(_mm256_add_ps(a41, b1));
+                        a50 = mish_vec_avx2(_mm256_add_ps(a50, b0));
+                        a51 = mish_vec_avx2(_mm256_add_ps(a51, b1));
+                    }
+                }
+                _mm256_storeu_ps(out_ptr.add(t * out_ch + col_off), a00);
+                _mm256_storeu_ps(out_ptr.add(t * out_ch + col_off + 8), a01);
+                _mm256_storeu_ps(out_ptr.add((t + 1) * out_ch + col_off), a10);
+                _mm256_storeu_ps(out_ptr.add((t + 1) * out_ch + col_off + 8), a11);
+                _mm256_storeu_ps(out_ptr.add((t + 2) * out_ch + col_off), a20);
+                _mm256_storeu_ps(out_ptr.add((t + 2) * out_ch + col_off + 8), a21);
+                _mm256_storeu_ps(out_ptr.add((t + 3) * out_ch + col_off), a30);
+                _mm256_storeu_ps(out_ptr.add((t + 3) * out_ch + col_off + 8), a31);
+                _mm256_storeu_ps(out_ptr.add((t + 4) * out_ch + col_off), a40);
+                _mm256_storeu_ps(out_ptr.add((t + 4) * out_ch + col_off + 8), a41);
+                _mm256_storeu_ps(out_ptr.add((t + 5) * out_ch + col_off), a50);
+                _mm256_storeu_ps(out_ptr.add((t + 5) * out_ch + col_off + 8), a51);
+                t += 6;
+            }
+            if t + 4 == TILES {
+                let mut a00 = _mm256_setzero_ps();
+                let mut a01 = _mm256_setzero_ps();
+                let mut a10 = _mm256_setzero_ps();
+                let mut a11 = _mm256_setzero_ps();
+                let mut a20 = _mm256_setzero_ps();
+                let mut a21 = _mm256_setzero_ps();
+                let mut a30 = _mm256_setzero_ps();
+                let mut a31 = _mm256_setzero_ps();
+                for tap in 0..3usize {
+                    let row_base = in_ptr.add((t + tap) * in_ch);
+                    let w_tap = w_tile.add(tap * in_ch * PACK_N + w_col);
+                    for c in 0..in_ch {
+                        let w_ptr = w_tap.add(c * PACK_N);
+                        let b0 = _mm256_loadu_ps(w_ptr);
+                        let b1 = _mm256_loadu_ps(w_ptr.add(8));
+                        let v0 = _mm256_broadcast_ss(&*row_base.add(c));
+                        let v1 = _mm256_broadcast_ss(&*row_base.add(in_ch + c));
+                        let v2 = _mm256_broadcast_ss(&*row_base.add(2 * in_ch + c));
+                        let v3 = _mm256_broadcast_ss(&*row_base.add(3 * in_ch + c));
+                        a00 = _mm256_fmadd_ps(v0, b0, a00);
+                        a01 = _mm256_fmadd_ps(v0, b1, a01);
+                        a10 = _mm256_fmadd_ps(v1, b0, a10);
+                        a11 = _mm256_fmadd_ps(v1, b1, a11);
+                        a20 = _mm256_fmadd_ps(v2, b0, a20);
+                        a21 = _mm256_fmadd_ps(v2, b1, a21);
+                        a30 = _mm256_fmadd_ps(v3, b0, a30);
+                        a31 = _mm256_fmadd_ps(v3, b1, a31);
+                    }
+                }
+                match epilogue {
+                    Epilogue::None => {}
+                    Epilogue::BiasMish(bias) => {
+                        let b0 = _mm256_loadu_ps(bias.as_ptr().add(col_off));
+                        let b1 = _mm256_loadu_ps(bias.as_ptr().add(col_off + 8));
+                        a00 = mish_vec_avx2(_mm256_add_ps(a00, b0));
+                        a01 = mish_vec_avx2(_mm256_add_ps(a01, b1));
+                        a10 = mish_vec_avx2(_mm256_add_ps(a10, b0));
+                        a11 = mish_vec_avx2(_mm256_add_ps(a11, b1));
+                        a20 = mish_vec_avx2(_mm256_add_ps(a20, b0));
+                        a21 = mish_vec_avx2(_mm256_add_ps(a21, b1));
+                        a30 = mish_vec_avx2(_mm256_add_ps(a30, b0));
+                        a31 = mish_vec_avx2(_mm256_add_ps(a31, b1));
+                    }
+                }
+                _mm256_storeu_ps(out_ptr.add(t * out_ch + col_off), a00);
+                _mm256_storeu_ps(out_ptr.add(t * out_ch + col_off + 8), a01);
+                _mm256_storeu_ps(out_ptr.add((t + 1) * out_ch + col_off), a10);
+                _mm256_storeu_ps(out_ptr.add((t + 1) * out_ch + col_off + 8), a11);
+                _mm256_storeu_ps(out_ptr.add((t + 2) * out_ch + col_off), a20);
+                _mm256_storeu_ps(out_ptr.add((t + 2) * out_ch + col_off + 8), a21);
+                _mm256_storeu_ps(out_ptr.add((t + 3) * out_ch + col_off), a30);
+                _mm256_storeu_ps(out_ptr.add((t + 3) * out_ch + col_off + 8), a31);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn conv1d_direct_avx512(padded_in: &[f32], conv: &PackedConv, out: &mut [f32], epilogue: Epilogue<'_>) {
+    use std::arch::x86_64::*;
+    let in_ch = conv.in_channels;
+    let out_ch = conv.out_channels;
+    let n_tiles = out_ch / PACK_N;
+    let k_total = 3 * in_ch;
+    let in_ptr = padded_in.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+
+    for n_tile in 0..n_tiles {
+        let out_base = n_tile * PACK_N;
+        let w_tile = conv.weights.as_ptr().add(n_tile * k_total * PACK_N);
+        let mut t = 0usize;
+        while t + 8 <= TILES {
+            let mut a00 = _mm512_setzero_ps();
+            let mut a01 = _mm512_setzero_ps();
+            let mut a10 = _mm512_setzero_ps();
+            let mut a11 = _mm512_setzero_ps();
+            let mut a20 = _mm512_setzero_ps();
+            let mut a21 = _mm512_setzero_ps();
+            let mut a30 = _mm512_setzero_ps();
+            let mut a31 = _mm512_setzero_ps();
+            let mut a40 = _mm512_setzero_ps();
+            let mut a41 = _mm512_setzero_ps();
+            let mut a50 = _mm512_setzero_ps();
+            let mut a51 = _mm512_setzero_ps();
+            let mut a60 = _mm512_setzero_ps();
+            let mut a61 = _mm512_setzero_ps();
+            let mut a70 = _mm512_setzero_ps();
+            let mut a71 = _mm512_setzero_ps();
+            for tap in 0..3usize {
+                let row_base = in_ptr.add((t + tap) * in_ch);
+                let w_tap = w_tile.add(tap * in_ch * PACK_N);
+                for c in 0..in_ch {
+                    let w_ptr = w_tap.add(c * PACK_N);
+                    let b0 = _mm512_loadu_ps(w_ptr);
+                    let b1 = _mm512_loadu_ps(w_ptr.add(16));
+                    let v0 = _mm512_set1_ps(*row_base.add(c));
+                    let v1 = _mm512_set1_ps(*row_base.add(in_ch + c));
+                    let v2 = _mm512_set1_ps(*row_base.add(2 * in_ch + c));
+                    let v3 = _mm512_set1_ps(*row_base.add(3 * in_ch + c));
+                    let v4 = _mm512_set1_ps(*row_base.add(4 * in_ch + c));
+                    let v5 = _mm512_set1_ps(*row_base.add(5 * in_ch + c));
+                    let v6 = _mm512_set1_ps(*row_base.add(6 * in_ch + c));
+                    let v7 = _mm512_set1_ps(*row_base.add(7 * in_ch + c));
+                    a00 = _mm512_fmadd_ps(v0, b0, a00);
+                    a01 = _mm512_fmadd_ps(v0, b1, a01);
+                    a10 = _mm512_fmadd_ps(v1, b0, a10);
+                    a11 = _mm512_fmadd_ps(v1, b1, a11);
+                    a20 = _mm512_fmadd_ps(v2, b0, a20);
+                    a21 = _mm512_fmadd_ps(v2, b1, a21);
+                    a30 = _mm512_fmadd_ps(v3, b0, a30);
+                    a31 = _mm512_fmadd_ps(v3, b1, a31);
+                    a40 = _mm512_fmadd_ps(v4, b0, a40);
+                    a41 = _mm512_fmadd_ps(v4, b1, a41);
+                    a50 = _mm512_fmadd_ps(v5, b0, a50);
+                    a51 = _mm512_fmadd_ps(v5, b1, a51);
+                    a60 = _mm512_fmadd_ps(v6, b0, a60);
+                    a61 = _mm512_fmadd_ps(v6, b1, a61);
+                    a70 = _mm512_fmadd_ps(v7, b0, a70);
+                    a71 = _mm512_fmadd_ps(v7, b1, a71);
+                }
+            }
+            match epilogue {
+                Epilogue::None => {}
+                Epilogue::BiasMish(bias) => {
+                    let b0 = _mm512_loadu_ps(bias.as_ptr().add(out_base));
+                    let b1 = _mm512_loadu_ps(bias.as_ptr().add(out_base + 16));
+                    a00 = mish_vec_avx512(_mm512_add_ps(a00, b0));
+                    a01 = mish_vec_avx512(_mm512_add_ps(a01, b1));
+                    a10 = mish_vec_avx512(_mm512_add_ps(a10, b0));
+                    a11 = mish_vec_avx512(_mm512_add_ps(a11, b1));
+                    a20 = mish_vec_avx512(_mm512_add_ps(a20, b0));
+                    a21 = mish_vec_avx512(_mm512_add_ps(a21, b1));
+                    a30 = mish_vec_avx512(_mm512_add_ps(a30, b0));
+                    a31 = mish_vec_avx512(_mm512_add_ps(a31, b1));
+                    a40 = mish_vec_avx512(_mm512_add_ps(a40, b0));
+                    a41 = mish_vec_avx512(_mm512_add_ps(a41, b1));
+                    a50 = mish_vec_avx512(_mm512_add_ps(a50, b0));
+                    a51 = mish_vec_avx512(_mm512_add_ps(a51, b1));
+                    a60 = mish_vec_avx512(_mm512_add_ps(a60, b0));
+                    a61 = mish_vec_avx512(_mm512_add_ps(a61, b1));
+                    a70 = mish_vec_avx512(_mm512_add_ps(a70, b0));
+                    a71 = mish_vec_avx512(_mm512_add_ps(a71, b1));
+                }
+            }
+            _mm512_storeu_ps(out_ptr.add(t * out_ch + out_base), a00);
+            _mm512_storeu_ps(out_ptr.add(t * out_ch + out_base + 16), a01);
+            _mm512_storeu_ps(out_ptr.add((t + 1) * out_ch + out_base), a10);
+            _mm512_storeu_ps(out_ptr.add((t + 1) * out_ch + out_base + 16), a11);
+            _mm512_storeu_ps(out_ptr.add((t + 2) * out_ch + out_base), a20);
+            _mm512_storeu_ps(out_ptr.add((t + 2) * out_ch + out_base + 16), a21);
+            _mm512_storeu_ps(out_ptr.add((t + 3) * out_ch + out_base), a30);
+            _mm512_storeu_ps(out_ptr.add((t + 3) * out_ch + out_base + 16), a31);
+            _mm512_storeu_ps(out_ptr.add((t + 4) * out_ch + out_base), a40);
+            _mm512_storeu_ps(out_ptr.add((t + 4) * out_ch + out_base + 16), a41);
+            _mm512_storeu_ps(out_ptr.add((t + 5) * out_ch + out_base), a50);
+            _mm512_storeu_ps(out_ptr.add((t + 5) * out_ch + out_base + 16), a51);
+            _mm512_storeu_ps(out_ptr.add((t + 6) * out_ch + out_base), a60);
+            _mm512_storeu_ps(out_ptr.add((t + 6) * out_ch + out_base + 16), a61);
+            _mm512_storeu_ps(out_ptr.add((t + 7) * out_ch + out_base), a70);
+            _mm512_storeu_ps(out_ptr.add((t + 7) * out_ch + out_base + 16), a71);
+            t += 8;
+        }
+        if t + 2 == TILES {
+            let mut a00 = _mm512_setzero_ps();
+            let mut a01 = _mm512_setzero_ps();
+            let mut a10 = _mm512_setzero_ps();
+            let mut a11 = _mm512_setzero_ps();
+            for tap in 0..3usize {
+                let row_base = in_ptr.add((t + tap) * in_ch);
+                let w_tap = w_tile.add(tap * in_ch * PACK_N);
+                for c in 0..in_ch {
+                    let w_ptr = w_tap.add(c * PACK_N);
+                    let b0 = _mm512_loadu_ps(w_ptr);
+                    let b1 = _mm512_loadu_ps(w_ptr.add(16));
+                    let v0 = _mm512_set1_ps(*row_base.add(c));
+                    let v1 = _mm512_set1_ps(*row_base.add(in_ch + c));
+                    a00 = _mm512_fmadd_ps(v0, b0, a00);
+                    a01 = _mm512_fmadd_ps(v0, b1, a01);
+                    a10 = _mm512_fmadd_ps(v1, b0, a10);
+                    a11 = _mm512_fmadd_ps(v1, b1, a11);
+                }
+            }
+            match epilogue {
+                Epilogue::None => {}
+                Epilogue::BiasMish(bias) => {
+                    let b0 = _mm512_loadu_ps(bias.as_ptr().add(out_base));
+                    let b1 = _mm512_loadu_ps(bias.as_ptr().add(out_base + 16));
+                    a00 = mish_vec_avx512(_mm512_add_ps(a00, b0));
+                    a01 = mish_vec_avx512(_mm512_add_ps(a01, b1));
+                    a10 = mish_vec_avx512(_mm512_add_ps(a10, b0));
+                    a11 = mish_vec_avx512(_mm512_add_ps(a11, b1));
+                }
+            }
+            _mm512_storeu_ps(out_ptr.add(t * out_ch + out_base), a00);
+            _mm512_storeu_ps(out_ptr.add(t * out_ch + out_base + 16), a01);
+            _mm512_storeu_ps(out_ptr.add((t + 1) * out_ch + out_base), a10);
+            _mm512_storeu_ps(out_ptr.add((t + 1) * out_ch + out_base + 16), a11);
+        }
+    }
+}
+
+fn gemv_packed_bias_mish_scalar(
+    input: &[f32],
+    weights: &[f32],
+    bias: &[f32],
+    out: &mut [f32],
+    in_dim: usize,
+    out_dim: usize,
+) {
+    let n_tiles = out_dim / PACK_N;
+    for n_tile in 0..n_tiles {
+        let out_base = n_tile * PACK_N;
+        let w_tile = &weights[n_tile * in_dim * PACK_N..(n_tile + 1) * in_dim * PACK_N];
+        let mut acc = [0.0f32; PACK_N];
+        for k in 0..in_dim {
+            let a = input[k];
+            let w = &w_tile[k * PACK_N..(k + 1) * PACK_N];
+            for lane in 0..PACK_N {
+                acc[lane] += a * w[lane];
+            }
+        }
+        for lane in 0..PACK_N {
+            out[out_base + lane] = mish_exact(acc[lane] + bias[out_base + lane]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemv_packed_bias_mish_avx2(
+    input: &[f32],
+    weights: &[f32],
+    bias: &[f32],
+    out: &mut [f32],
+    in_dim: usize,
+    out_dim: usize,
+) {
+    use std::arch::x86_64::*;
+    let n_tiles = out_dim / PACK_N;
+    for n_tile in 0..n_tiles {
+        let out_base = n_tile * PACK_N;
+        let w_tile = weights.as_ptr().add(n_tile * in_dim * PACK_N);
+        let mut a0 = _mm256_loadu_ps(bias.as_ptr().add(out_base));
+        let mut a1 = _mm256_loadu_ps(bias.as_ptr().add(out_base + 8));
+        let mut a2 = _mm256_loadu_ps(bias.as_ptr().add(out_base + 16));
+        let mut a3 = _mm256_loadu_ps(bias.as_ptr().add(out_base + 24));
+        for k in 0..in_dim {
+            let v = _mm256_broadcast_ss(&*input.as_ptr().add(k));
+            let w = w_tile.add(k * PACK_N);
+            a0 = _mm256_fmadd_ps(v, _mm256_loadu_ps(w), a0);
+            a1 = _mm256_fmadd_ps(v, _mm256_loadu_ps(w.add(8)), a1);
+            a2 = _mm256_fmadd_ps(v, _mm256_loadu_ps(w.add(16)), a2);
+            a3 = _mm256_fmadd_ps(v, _mm256_loadu_ps(w.add(24)), a3);
+        }
+        _mm256_storeu_ps(out.as_mut_ptr().add(out_base), mish_vec_avx2(a0));
+        _mm256_storeu_ps(out.as_mut_ptr().add(out_base + 8), mish_vec_avx2(a1));
+        _mm256_storeu_ps(out.as_mut_ptr().add(out_base + 16), mish_vec_avx2(a2));
+        _mm256_storeu_ps(out.as_mut_ptr().add(out_base + 24), mish_vec_avx2(a3));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn gemv_packed_bias_mish_avx512(
+    input: &[f32],
+    weights: &[f32],
+    bias: &[f32],
+    out: &mut [f32],
+    in_dim: usize,
+    out_dim: usize,
+) {
+    use std::arch::x86_64::*;
+    let n_tiles = out_dim / PACK_N;
+    for n_tile in 0..n_tiles {
+        let out_base = n_tile * PACK_N;
+        let w_tile = weights.as_ptr().add(n_tile * in_dim * PACK_N);
+        let mut a0 = _mm512_loadu_ps(bias.as_ptr().add(out_base));
+        let mut a1 = _mm512_loadu_ps(bias.as_ptr().add(out_base + 16));
+        for k in 0..in_dim {
+            let v = _mm512_set1_ps(*input.as_ptr().add(k));
+            let w = w_tile.add(k * PACK_N);
+            a0 = _mm512_fmadd_ps(v, _mm512_loadu_ps(w), a0);
+            a1 = _mm512_fmadd_ps(v, _mm512_loadu_ps(w.add(16)), a1);
+        }
+        _mm512_storeu_ps(out.as_mut_ptr().add(out_base), mish_vec_avx512(a0));
+        _mm512_storeu_ps(out.as_mut_ptr().add(out_base + 16), mish_vec_avx512(a1));
     }
 }
