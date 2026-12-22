@@ -1,5 +1,8 @@
 name: mortal-label
 
+permissions:
+  contents: write
+
 on:
   workflow_dispatch:
     inputs:
@@ -19,6 +22,15 @@ on:
         description: "rayon threads for per-game encoding"
         required: false
         default: "4"
+      max_hanchan:
+        description: "0 = all, otherwise cap hanchan"
+        required: false
+        default: "0"
+      publish:
+        description: "upload labels to the labels-latest release"
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   label:
@@ -87,12 +99,29 @@ jobs:
             "$RUNNER_TEMP/mortal_582500.safetensors" \
             "${{ inputs.chunk }}" \
             "${{ inputs.max_states }}" \
+            "${{ inputs.max_hanchan }}" \
+            "${{ inputs.threads }}" \
             > out/label_report.json 2> out/label_time.txt || {
               tail -n 40 out/label_time.txt >&2
               exit 1
             }
           cat out/label_report.json
           ls -l out/labels.bin >> out/disk.txt
+      - name: Publish labels
+        if: inputs.publish && success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAX_STATES: ${{ inputs.max_states }}
+          SHARD: ${{ inputs.shard }}
+        run: |
+          set -euo pipefail
+          gh release view labels-latest >/dev/null 2>&1 || \
+            gh release create labels-latest --title "distillation labels" --notes "automated teacher labels"
+          base="$(basename "$SHARD" .parquet)"
+          asset="labels-${base}-${MAX_STATES}.bin"
+          cp out/labels.bin "out/${asset}"
+          gh release upload labels-latest "out/${asset}" --clobber
+          gh release upload labels-latest out/label_report.json --clobber
       - name: Summary
         if: always()
         run: |
