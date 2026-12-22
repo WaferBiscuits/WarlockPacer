@@ -9,6 +9,7 @@ mod tenhou;
 mod train;
 mod mortal_fast;
 mod mortal_net;
+mod play;
 mod sha256;
 mod train_bench;
 
@@ -109,6 +110,23 @@ fn run() -> Result<(), String> {
             let report = train_bench::run_train_bench(shape, batch, steps, latency_samples)
                 .map_err(|e| format!("train bench failed: {:#}", e))?;
             println!("{}", train_bench::report_to_json(&report));
+            Ok(())
+        }
+        "arena" => {
+            let challenger = args.next().ok_or_else(usage_arena)?;
+            let champion = args.next().ok_or_else(usage_arena)?;
+            let sets = args.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(8);
+            let seed = args.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1);
+            let key = args.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(riichi_bench::DEFAULT_KEY);
+            let options = play::ArenaOptions {
+                challenger: std::path::PathBuf::from(&challenger),
+                champion: std::path::PathBuf::from(&champion),
+                seed,
+                key,
+                sets,
+            };
+            let report = play::run_arena(&options).map_err(|e| format!("arena failed: {:#}", e))?;
+            println!("{}", report.to_json());
             Ok(())
         }
         "mortal-label" => {
@@ -317,6 +335,10 @@ fn run() -> Result<(), String> {
 
 fn usage_label() -> String {
     "usage: mortal-label <shard.parquet> <out.bin> <weights.safetensors> [chunk] [max_states] [max_hanchan] [threads]".to_string()
+}
+
+fn usage_arena() -> String {
+    "usage: arena <challenger.safetensors> <champion.safetensors> [sets] [seed] [key]".to_string()
 }
 
 fn usage_train() -> String {
