@@ -449,6 +449,18 @@ impl MortalFast {
         Ok((report, q))
     }
 
+    pub fn time_convolutions(&self, rows: usize, repetitions: usize) -> f64 {
+        let x = vec![0.5f32; rows * CHANNELS];
+        let kernel = &self.blocks[0].conv_b;
+        let mut sink = Vec::new();
+        let started = std::time::Instant::now();
+        for _ in 0..repetitions {
+            sink = self.conv(&x, rows, CHANNELS, kernel, CHANNELS);
+        }
+        let _ = sink;
+        started.elapsed().as_secs_f64()
+    }
+
     pub fn to_channel_major(&self, values: &[f32], batch: usize, channels: usize) -> Vec<f32> {
         let rows = batch * TILES;
         let mut out = vec![0.0f32; rows * channels];
@@ -476,6 +488,121 @@ fn sigmoid_scalar(value: f32) -> f32 {
 }
 
 fn accumulate_tile(
+    a: &[f32],
+    b: &[f32],
+    block: &mut [f32],
+    base_row: usize,
+    rows_here: usize,
+    n: usize,
+    k: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if rows_here == 8
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            unsafe { accumulate_eight_rows_avx2(a, b, block, base_row, n, k) };
+            return;
+        }
+    }
+    accumulate_tile_scalar(a, b, block, base_row, rows_here, n, k);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_eight_rows_avx2(
+    a: &[f32],
+    b: &[f32],
+    block: &mut [f32],
+    base_row: usize,
+    n: usize,
+    k: usize,
+) {
+    use std::arch::x86_64::{
+        _mm256_broadcast_ss, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+    };
+    block.fill(0.0);
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+    let mut column = 0usize;
+    while column + 8 <= n {
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+        let mut acc4 = _mm256_setzero_ps();
+        let mut acc5 = _mm256_setzero_ps();
+        let mut acc6 = _mm256_setzero_ps();
+        let mut acc7 = _mm256_setzero_ps();
+        for depth in 0..k {
+            let source = _mm256_loadu_ps(b_ptr.add(depth * n + column));
+            acc0 = _mm256_fmadd_ps(
+                _mm256_broadcast_ss(a_ptr.add((base_row) * k + depth)),
+                source,
+                acc0,
+            );
+            acc1 = _mm256_fmadd_ps(
+                _mm256_broadcast_ss(a_ptr.add((base_row + 1) * k + depth)),
+                source,
+                acc1,
+            );
+            acc2 = _mm256_fmadd_ps(
+                _mm256_broadcast_ss(a_ptr.add((base_row + 2) * k + depth)),
+                source,
+                acc2,
+            );
+            acc3 = _mm256_fmadd_ps(
+                _mm256_broadcast_ss(a_ptr.add((base_row + 3) * k + depth)),
+                source,
+                acc3,
+            );
+            acc4 = _mm256_fmadd_ps(
+                _mm256_broadcast_ss(a_ptr.add((base_row + 4) * k + depth)),
+                source,
+                acc4,
+            );
+            acc5 = _mm256_fmadd_ps(
+                _mm256_broadcast_ss(a_ptr.add((base_row + 5) * k + depth)),
+                source,
+                acc5,
+            );
+            acc6 = _mm256_fmadd_ps(
+                _mm256_broadcast_ss(a_ptr.add((base_row + 6) * k + depth)),
+                source,
+                acc6,
+            );
+            acc7 = _mm256_fmadd_ps(
+                _mm256_broadcast_ss(a_ptr.add((base_row + 7) * k + depth)),
+                source,
+                acc7,
+            );
+        }
+        let out_ptr = block.as_mut_ptr();
+        _mm256_storeu_ps(out_ptr.add(column), acc0);
+        _mm256_storeu_ps(out_ptr.add(n + column), acc1);
+        _mm256_storeu_ps(out_ptr.add(2 * n + column), acc2);
+        _mm256_storeu_ps(out_ptr.add(3 * n + column), acc3);
+        _mm256_storeu_ps(out_ptr.add(4 * n + column), acc4);
+        _mm256_storeu_ps(out_ptr.add(5 * n + column), acc5);
+        _mm256_storeu_ps(out_ptr.add(6 * n + column), acc6);
+        _mm256_storeu_ps(out_ptr.add(7 * n + column), acc7);
+        column += 8;
+    }
+    while column < n {
+        for row in 0..8 {
+            let a_row = &a[(base_row + row) * k..(base_row + row + 1) * k];
+            let mut acc = 0.0f32;
+            for depth in 0..k {
+                acc += a_row[depth] * b[depth * n + column];
+            }
+            block[row * n + column] = acc;
+        }
+        column += 1;
+    }
+}
+
+fn accumulate_tile_scalar(
     a: &[f32],
     b: &[f32],
     block: &mut [f32],

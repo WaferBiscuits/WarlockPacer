@@ -442,6 +442,7 @@ pub struct CheckReport {
     pub ca1_max_abs_diff: f64,
     pub block1_max_abs_diff: f64,
     pub phi_max_abs_diff: f64,
+    pub conv_only_ms_per_state: f64,
     pub batch1_p50_ms: f64,
     pub batch1_p95_ms: f64,
     pub throughput_states_per_second: f64,
@@ -591,6 +592,7 @@ pub fn run_check_fast(
         ca1_max_abs_diff: ca1_diff,
         block1_max_abs_diff: block1_diff,
         phi_max_abs_diff: phi_diff,
+        conv_only_ms_per_state: 0.0,
         batch1_p50_ms: percentile(&latencies, 0.5),
         batch1_p95_ms: percentile(&latencies, 0.95),
         throughput_states_per_second: states.count as f64 / elapsed.max(1e-9),
@@ -772,6 +774,7 @@ pub fn run_check(
         ca1_max_abs_diff: ca1_diff,
         block1_max_abs_diff: block1_diff,
         phi_max_abs_diff: phi_diff,
+        conv_only_ms_per_state: 0.0,
         batch1_p50_ms: percentile(&latencies, 0.5),
         batch1_p95_ms: percentile(&latencies, 0.95),
         throughput_states_per_second: states.count as f64 / elapsed.max(1e-9),
@@ -781,7 +784,7 @@ pub fn run_check(
 
 pub fn check_report_to_json(report: &CheckReport) -> String {
     format!(
-        "{{\n  \"param_count\": {},\n  \"states\": {},\n  \"threads\": {},\n  \"reference_present\": {},\n  \"legal_slot_max_abs_diff\": {:.6},\n  \"argmax_agreement\": {:.4},\n  \"stem_max_abs_diff\": {:.6},\n  \"resunit1_max_abs_diff\": {:.6},\n  \"mean1_max_abs_diff\": {:.6},\n  \"peak1_max_abs_diff\": {:.6},\n  \"gate1_max_abs_diff\": {:.6},\n  \"ca1_max_abs_diff\": {:.6},\n  \"block1_max_abs_diff\": {:.6},\n  \"phi_max_abs_diff\": {:.6},\n  \"batch1_p50_ms\": {:.3},\n  \"batch1_p95_ms\": {:.3},\n  \"throughput_states_per_second\": {:.2},\n  \"encode_ms_per_state\": {:.3}\n}}",
+        "{{\n  \"param_count\": {},\n  \"states\": {},\n  \"threads\": {},\n  \"reference_present\": {},\n  \"legal_slot_max_abs_diff\": {:.6},\n  \"argmax_agreement\": {:.4},\n  \"stem_max_abs_diff\": {:.6},\n  \"resunit1_max_abs_diff\": {:.6},\n  \"mean1_max_abs_diff\": {:.6},\n  \"peak1_max_abs_diff\": {:.6},\n  \"gate1_max_abs_diff\": {:.6},\n  \"ca1_max_abs_diff\": {:.6},\n  \"block1_max_abs_diff\": {:.6},\n  \"phi_max_abs_diff\": {:.6},\n  \"conv_only_ms_per_state\": {:.3},\n  \"batch1_p50_ms\": {:.3},\n  \"batch1_p95_ms\": {:.3},\n  \"throughput_states_per_second\": {:.2},\n  \"encode_ms_per_state\": {:.3}\n}}",
         report.param_count,
         report.states,
         report.threads,
@@ -796,6 +799,7 @@ pub fn check_report_to_json(report: &CheckReport) -> String {
         report.ca1_max_abs_diff,
         report.block1_max_abs_diff,
         report.phi_max_abs_diff,
+        report.conv_only_ms_per_state,
         report.batch1_p50_ms,
         report.batch1_p95_ms,
         report.throughput_states_per_second,
