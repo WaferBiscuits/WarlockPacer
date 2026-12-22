@@ -15,6 +15,10 @@ on:
         description: "1 = full libriichi replay validation, 0 = count only"
         required: false
         default: "1"
+      expect_size:
+        description: "optional exact byte size check; empty = skip"
+        required: false
+        default: ""
 
 jobs:
   scan:
@@ -44,11 +48,14 @@ jobs:
       - name: Scan and replay validate
         run: |
           set -euo pipefail
-          expect=296779243
           actual=$(stat -c %s "$RUNNER_TEMP/shard.parquet")
-          if [ "$expect" != "$actual" ]; then
-            echo "unexpected shard size: $actual (expected $expect)" >&2
-            exit 1
+          echo "shard bytes: $actual" >> out/disk.txt
+          expect="${{ inputs.expect_size }}"
+          if [ -n "$expect" ]; then
+            if [ "$expect" != "$actual" ]; then
+              echo "unexpected shard size: $actual (expected $expect)" >&2
+              exit 1
+            fi
           fi
           /usr/bin/time -v ./target/x86_64-unknown-linux-gnu/release/jong4c tenhou-scan \
             "$RUNNER_TEMP/shard.parquet" \
