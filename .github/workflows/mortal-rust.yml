@@ -62,42 +62,33 @@ jobs:
             out \
             "$RUNNER_TEMP/mortal_582500.safetensors" \
             out/torch_report.json
-      - name: Candle check single thread
+      - name: Back to back backend sweep
         run: |
           set -euo pipefail
-          RAYON_NUM_THREADS=1 ./target/x86_64-unknown-linux-gnu/release/jong4c mortal-check \
-            out/states.bin "$RUNNER_TEMP/mortal_582500.safetensors" out 60 > out/candle_check_1t.json
-      - name: Candle check four threads
-        run: |
-          set -euo pipefail
-          RAYON_NUM_THREADS=4 ./target/x86_64-unknown-linux-gnu/release/jong4c mortal-check \
-            out/states.bin "$RUNNER_TEMP/mortal_582500.safetensors" out 60 > out/candle_check_4t.json
-      - name: Fast backend single thread
-        run: |
-          set -euo pipefail
-          RAYON_NUM_THREADS=1 ./target/x86_64-unknown-linux-gnu/release/jong4c mortal-check \
-            out/states.bin "$RUNNER_TEMP/mortal_582500.safetensors" out fast 60 > out/fast_check_1t.json
-      - name: Fast backend four threads
-        run: |
-          set -euo pipefail
-          RAYON_NUM_THREADS=4 ./target/x86_64-unknown-linux-gnu/release/jong4c mortal-check \
-            out/states.bin "$RUNNER_TEMP/mortal_582500.safetensors" out fast 60 > out/fast_check_4t.json
+          BIN=./target/x86_64-unknown-linux-gnu/release/jong4c
+          for backend in candle fast; do
+            for threads in 1 2 3 4; do
+              echo "::group::${backend} ${threads}t"
+              RAYON_NUM_THREADS="$threads" "$BIN" mortal-check \
+                out/states.bin \
+                "$RUNNER_TEMP/mortal_582500.safetensors" \
+                out \
+                "$backend" \
+                60 \
+                > "out/${backend}_check_${threads}t.json"
+              cat "out/${backend}_check_${threads}t.json"
+              echo "::endgroup::"
+            done
+          done
       - name: Summary
         if: always()
         run: |
           {
             echo "### mortal rust compare"
             echo '```'
-            cat out/uname.txt out/lscpu.txt 2>/dev/null | head -n 20
+            head -n 12 out/lscpu.txt 2>/dev/null || true
             echo '```'
-            for file in out/torch_report.json out/candle_check_1t.json out/candle_check_4t.json out/fast_check_1t.json out/fast_check_4t.json; do
-              if [ -f "$file" ]; then
-                echo "#### $file"
-                echo '```json'
-                cat "$file"
-                echo '```'
-              fi
-            done
+            python3 scripts/sweep_summary.py out 2>/dev/null || true
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()

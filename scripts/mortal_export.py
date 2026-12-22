@@ -79,10 +79,12 @@ def main():
 
     sweep = []
     with torch.inference_mode():
-        for thread_count in (1, 2, 4):
+        for thread_count in (1, 2, 3, 4):
             torch.set_num_threads(thread_count)
             phi = brain(obs_tensor)
             q = dqn(phi, mask_tensor)
+            batch_q = q.masked_fill(~mask_tensor, 0.0).to(torch.float32).contiguous()
+            batch_argmax = q.masked_fill(~mask_tensor, -1e30).argmax(-1).to(torch.int64)
             latencies = []
             for _ in range(10):
                 torch.set_num_threads(thread_count)
@@ -105,6 +107,8 @@ def main():
             sweep.append(
                 {
                     "threads": thread_count,
+                    "batch_q_digest": float(batch_q.double().sum().item()),
+                    "batch_argmax_digest": int(batch_argmax.sum().item()),
                     "batch1_p50_ms": percentile(latencies, 0.50),
                     "batch1_p95_ms": percentile(latencies, 0.95),
                     "states_per_second": obs.shape[0] * rounds / elapsed,
