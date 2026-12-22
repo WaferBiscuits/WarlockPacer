@@ -10,6 +10,7 @@ use std::time::Instant;
 use anyhow::{Result, anyhow};
 use candle_core::safetensors;
 use candle_core::{DType, Device, Tensor};
+use candle_nn::ops::sigmoid;
 
 pub const MORTAL_CHANNELS: usize = 192;
 pub const MORTAL_BLOCKS: usize = 40;
@@ -110,7 +111,7 @@ fn conv1d(x: &Tensor, kernel: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> 
 fn mish(x: &Tensor) -> Result<Tensor> {
     let inner = x.abs()?.neg()?.exp()?.affine(1.0, 1.0)?.log()?;
     let softplus = x.relu()?.add(&inner)?;
-    x.mul(&softplus.tanh()?)
+    Ok(x.mul(&softplus.tanh()?)?)
 }
 
 fn amax_over_time(x: &Tensor) -> Result<Tensor> {
@@ -138,7 +139,7 @@ fn channel_attention(x: &Tensor, weights: &BlockWeights) -> Result<Tensor> {
         .relu()?
         .matmul(&weights.attention_w1)?
         .broadcast_add(&weights.attention_b1)?;
-    let gate = (&mean + &peak)?.sigmoid()?.reshape((batch, channels, 1))?;
+    let gate = sigmoid(&(&mean + &peak)?)?.reshape((batch, channels, 1))?;
     Ok(x.broadcast_mul(&gate)?)
 }
 
@@ -351,12 +352,13 @@ pub fn synthetic_states(count: usize, seed: u64) -> StateSet {
     let mut masks = Vec::with_capacity(mask_values);
     for _ in 0..count {
         let legal = 3 + (next_u64(&mut rng) % 10) as usize;
+        let base = masks.len();
         for slot in 0..MORTAL_SLOTS {
             masks.push(if slot < legal { 1.0f32 } else { 0.0f32 });
         }
         for _ in 0..legal {
             let pick = (next_u64(&mut rng) % MORTAL_SLOTS as u64) as usize;
-            masks[masks.len() - MORTAL_SLOTS + pick] = 1.0;
+            masks[base + pick] = 1.0;
         }
     }
     StateSet {
