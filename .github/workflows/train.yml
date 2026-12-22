@@ -6,17 +6,47 @@ on:
       run_id:
         description: experiment id
         required: true
-      config:
-        description: model config path
+        default: "m1-smoke"
+      shard:
+        description: HF parquet shard
         required: false
-        default: configs/model_s.json
+        default: "data/tenhou-00000.parquet"
+      batch:
+        description: states per step
+        required: false
+        default: "256"
+      steps:
+        description: optimizer steps
+        required: false
+        default: "200"
+      lr:
+        description: peak learning rate
+        required: false
+        default: "0.0003"
+      labels_url:
+        description: optional teacher label URL (empty = pure BC)
+        required: false
+        default: ""
+      distill:
+        description: distillation weight, 0 = pure BC
+        required: false
+        default: "0"
+      resume_url:
+        description: optional checkpoint URL to resume from
+        required: false
+        default: ""
       wall_minutes:
-        description: internal wall clock budget
+        description: internal wall clock budget for the trainer
         required: false
         default: "320"
+      publish:
+        description: upload checkpoint to the ckpt-latest release
+        type: boolean
+        required: false
+        default: false
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: train-${{ inputs.run_id }}
@@ -36,20 +66,95 @@ jobs:
         with:
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
-      - run: mkdir -p out && uname -a > out/uname.txt && lscpu > out/lscpu.txt && free -m > out/mem.txt && df -h > out/disk.txt
+      - run: |
+          mkdir -p out
+          uname -a > out/uname.txt
+          lscpu > out/lscpu.txt
+          free -m > out/mem.txt
+          df -h > out/disk.txt
       - run: cargo build --release --target x86_64-unknown-linux-gnu
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out/hardware_info.json
-      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c budget > out/model_budget.json
-      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c ckpt-smoke "$RUNNER_TEMP/jong4c_smoke.ckpt" > out/ckpt_smoke.json
-      - run: |
-          echo "### hardware (train ${{ inputs.run_id }})" >> "$GITHUB_STEP_SUMMARY"
-          echo "config=${{ inputs.config }} wall_minutes=${{ inputs.wall_minutes }}" >> "$GITHUB_STEP_SUMMARY"
-          echo '```json' >> "$GITHUB_STEP_SUMMARY"
-          cat out/hardware_info.json >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Fetch shard
+        env:
+          SHARD: ${{ inputs.shard }}
+        run: |
+          set -euo pipefail
+          curl -sSL --retry 5 --retry-delay 3 \
+            -o "$RUNNER_TEMP/shard.parquet" \
+            "https://huggingface.co/datasets/hhim8826/tenhou-houou-mjai/resolve/main/${SHARD}"
+          ls -l "$RUNNER_TEMP/shard.parquet" >> out/disk.txt
+      - name: Fetch optional labels
+        if: inputs.labels_url != ''
+        env:
+          LABELS_URL: ${{ inputs.labels_url }}
+        run: |
+          set -euo pipefail
+          curl -sSL --retry 5 --retry-delay 3 -o "$RUNNER_TEMP/labels.bin" "$LABELS_URL"
+          ls -l "$RUNNER_TEMP/labels.bin" >> out/disk.txt
+      - name: Fetch optional checkpoint
+        if: inputs.resume_url != ''
+        env:
+          RESUME_URL: ${{ inputs.resume_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/resume"
+          curl -sSL --retry 5 --retry-delay 3 -o "$RUNNER_TEMP/resume/ckpt.safetensors" "$RESUME_URL"
+      - name: Train
+        env:
+          BATCH: ${{ inputs.batch }}
+          STEPS: ${{ inputs.steps }}
+          LR: ${{ inputs.lr }}
+          DISTILL: ${{ inputs.distill }}
+          LABELS_URL: ${{ inputs.labels_url }}
+          RESUME_URL: ${{ inputs.resume_url }}
+          WALL_MINUTES: ${{ inputs.wall_minutes }}
+        run: |
+          set -euo pipefail
+          budget="$(( WALL_MINUTES * 60 ))"
+          labels="-"
+          if [ -n "$LABELS_URL" ]; then labels="$RUNNER_TEMP/labels.bin"; fi
+          resume="-"
+          if [ -n "$RESUME_URL" ]; then resume="$RUNNER_TEMP/resume/ckpt.safetensors"; fi
+          timeout --signal=TERM --kill-after=60 "${budget}s" \
+            ./target/x86_64-unknown-linux-gnu/release/jong4c train \
+              "$RUNNER_TEMP/shard.parquet" \
+              out/train \
+              "$BATCH" "$STEPS" "$LR" "$labels" "$DISTILL" "$resume" \
+            > out/train_report.json 2> out/train_time.txt || {
+              tail -n 40 out/train_time.txt >&2
+              exit 1
+            }
+          cat out/train_report.json
+          ls -l out/train >> out/disk.txt
+      - name: Publish checkpoint
+        if: inputs.publish && success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          gh release view ckpt-latest >/dev/null 2>&1 || \
+            gh release create ckpt-latest --title "rolling checkpoints" --notes "automated rolling checkpoints"
+          asset="ckpt-${RUN_ID}-${{ github.run_id }}.safetensors"
+          cp out/train/ckpt.safetensors "out/${asset}"
+          gh release upload ckpt-latest "out/${asset}" --clobber
+          gh release upload ckpt-latest out/train/ckpt.json --clobber
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### train ${{ inputs.run_id }}"
+            echo '```'
+            cat out/train_report.json 2>/dev/null || tail -n 20 out/train_time.txt 2>/dev/null || true
+            echo '```'
+            grep -E "Elapsed|Maximum resident" out/train_time.txt 2>/dev/null || true
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hw-train-${{ inputs.run_id }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: out/
+          name: train-${{ inputs.run_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/*.json
+            out/*.txt
+            out/train/ckpt.*
           retention-days: 90
