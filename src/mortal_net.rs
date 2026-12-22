@@ -139,16 +139,14 @@ fn reduce_mean_over_time(x: &Tensor) -> Result<Tensor> {
 fn attention_gate(x: &Tensor, weights: &BlockWeights) -> Result<Tensor> {
     let mean = reduce_mean_over_time(x)?;
     let peak = amax_over_time(x)?;
-    let mean = mean
+    let mean = mish(&mean
         .matmul(&weights.attention_w0)?
-        .broadcast_add(&weights.attention_b0)?
-        .relu()?
+        .broadcast_add(&weights.attention_b0)?)?
         .matmul(&weights.attention_w1)?
         .broadcast_add(&weights.attention_b1)?;
-    let peak = peak
+    let peak = mish(&peak
         .matmul(&weights.attention_w0)?
-        .broadcast_add(&weights.attention_b0)?
-        .relu()?
+        .broadcast_add(&weights.attention_b0)?)?
         .matmul(&weights.attention_w1)?
         .broadcast_add(&weights.attention_b1)?;
     Ok(sigmoid(&(&mean + &peak)?)?)
