@@ -471,6 +471,43 @@ fn max_abs_diff(left: &[f32], right: &[f32]) -> f64 {
     worst
 }
 
+fn argmax_legal(row: &[f32], index: usize, masks: &[f32]) -> usize {
+    let mut best: Option<usize> = None;
+    for slot in 0..MORTAL_SLOTS {
+        if masks[index * MORTAL_SLOTS + slot] <= 0.0 {
+            continue;
+        }
+        let value = row[index * MORTAL_SLOTS + slot];
+        match best {
+            None => best = Some(slot),
+            Some(current) => {
+                if value > row[index * MORTAL_SLOTS + current] {
+                    best = Some(slot);
+                }
+            }
+        }
+    }
+    best.unwrap_or(0)
+}
+
+fn argmax_legal_ours(row: &[f32], index: usize, masks: &[f32]) -> usize {
+    let mut best: Option<usize> = None;
+    for slot in 0..MORTAL_SLOTS {
+        if masks[index * MORTAL_SLOTS + slot] <= 0.0 {
+            continue;
+        }
+        match best {
+            None => best = Some(slot),
+            Some(current) => {
+                if row[slot] > row[current] {
+                    best = Some(slot);
+                }
+            }
+        }
+    }
+    best.unwrap_or(0)
+}
+
 fn argmax_of(row: &[f32]) -> usize {
     let mut best = 0usize;
     for (index, value) in row.iter().enumerate() {
@@ -530,15 +567,9 @@ pub fn run_check(
                     legal_slot_max = diff;
                 }
             }
-            let mut best = 0usize;
-            for slot in 0..MORTAL_SLOTS {
-                let row_offset = index * MORTAL_SLOTS + best;
-                let candidate = index * MORTAL_SLOTS + slot;
-                if reference_rows[candidate] > reference_rows[row_offset] {
-                    best = slot;
-                }
-            }
-            if best == argmax_of(ours) {
+            if argmax_legal(&reference_rows, index, &states.masks)
+                == argmax_legal_ours(ours, index, &states.masks)
+            {
                 agreed += 1;
             }
         }
