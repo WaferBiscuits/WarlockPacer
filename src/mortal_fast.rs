@@ -382,22 +382,19 @@ impl MortalFast {
             for (index, value) in row.iter_mut().enumerate() {
                 *value += self.dqn_bias[index];
             }
-            let advantage = &mut row[1..];
+            let value = row[0];
             let mut legal_sum = 0.0f32;
             let mut legal_count = 0.0f32;
             for slot in 0..SLOTS {
-                let weight = mask[sample * SLOTS + slot];
-                if weight > 0.0 {
-                    legal_sum += advantage[slot];
+                if mask[sample * SLOTS + slot] > 0.0 {
+                    legal_sum += row[1 + slot];
                     legal_count += 1.0;
                 }
             }
             let legal_mean = legal_sum / legal_count.max(1.0);
-            let value = row[0];
             for slot in 0..SLOTS {
-                let legal = mask[sample * SLOTS + slot] > 0.0;
-                advantage[slot] = if legal {
-                    value + advantage[slot] - legal_mean
+                row[1 + slot] = if mask[sample * SLOTS + slot] > 0.0 {
+                    value + row[1 + slot] - legal_mean
                 } else {
                     -1e30
                 };
