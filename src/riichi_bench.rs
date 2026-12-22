@@ -15,7 +15,9 @@ struct ProbeStats {
     samples: AtomicU64,
     obs_v4_nanos: AtomicU64,
     obs_v3_nanos: AtomicU64,
+    compact_nanos: AtomicU64,
     legal_options: AtomicU64,
+    mask_mismatches: AtomicU64,
 }
 
 impl ProbeStats {
@@ -24,7 +26,9 @@ impl ProbeStats {
             samples: AtomicU64::new(0),
             obs_v4_nanos: AtomicU64::new(0),
             obs_v3_nanos: AtomicU64::new(0),
+            compact_nanos: AtomicU64::new(0),
             legal_options: AtomicU64::new(0),
+            mask_mismatches: AtomicU64::new(0),
         }
     }
 }
@@ -55,11 +59,21 @@ impl Agent for TimedTsumogiri {
             let t3 = Instant::now();
             let (_obs3, mask3) = state.encode_obs(3, false);
             let d3 = t3.elapsed().as_nanos() as u64;
+            let tc = Instant::now();
+            let (_planes, _scalars, mask_compact) = state.encode_obs_compact(false);
+            let dc = tc.elapsed().as_nanos() as u64;
             let legal = mask3.iter().filter(|v| **v).count() as u64;
+            let mismatched = mask3
+                .iter()
+                .zip(mask_compact.iter())
+                .filter(|(left, right)| left != right)
+                .count() as u64;
             self.stats.samples.fetch_add(1, Ordering::Relaxed);
             self.stats.obs_v4_nanos.fetch_add(d4, Ordering::Relaxed);
             self.stats.obs_v3_nanos.fetch_add(d3, Ordering::Relaxed);
+            self.stats.compact_nanos.fetch_add(dc, Ordering::Relaxed);
             self.stats.legal_options.fetch_add(legal, Ordering::Relaxed);
+            self.stats.mask_mismatches.fetch_add(mismatched, Ordering::Relaxed);
         }
         self.seat.react(log, state, invisible_state)
     }
@@ -158,6 +172,8 @@ pub struct RiichiBenchReport {
     pub encode_samples: u64,
     pub obs_v4_ms: f64,
     pub obs_v3_ms: f64,
+    pub obs_compact_ms: f64,
+    pub mask_mismatches: u64,
     pub average_legal_options: f64,
     pub scores_total: i64,
 }
@@ -228,6 +244,12 @@ pub fn run_riichi_bench(
     } else {
         0.0
     };
+    let obs_compact_ms = if samples > 0 {
+        stats.compact_nanos.load(Ordering::Relaxed) as f64 / samples as f64 / 1_000_000.0
+    } else {
+        0.0
+    };
+    let mask_mismatches = stats.mask_mismatches.load(Ordering::Relaxed);
     let average_legal_options = if samples > 0 {
         stats.legal_options.load(Ordering::Relaxed) as f64 / samples as f64
     } else {
@@ -249,6 +271,8 @@ pub fn run_riichi_bench(
         encode_samples: samples,
         obs_v4_ms,
         obs_v3_ms,
+        obs_compact_ms,
+        mask_mismatches,
         average_legal_options,
         scores_total,
     })
@@ -256,7 +280,7 @@ pub fn run_riichi_bench(
 
 pub fn report_to_json(report: &RiichiBenchReport) -> String {
     format!(
-        "{{\n  \"sets\": {},\n  \"threads\": {},\n  \"seed_key\": \"{:#x}\",\n  \"sample_every\": {},\n  \"wall_ms\": {:.1},\n  \"hanchans\": {},\n  \"hanchan_per_second\": {:.4},\n  \"hanchan_per_hour\": {:.1},\n  \"decisions_per_second_estimate\": {:.1},\n  \"rank_counts\": [{}, {}, {}, {}],\n  \"average_rank\": {:.4},\n  \"encode_samples\": {},\n  \"obs_v4_ms_per_decision\": {:.4},\n  \"obs_v3_ms_per_decision\": {:.4},\n  \"average_legal_options\": {:.3},\n  \"scores_total\": {}\n}}",
+        "{{\n  \"sets\": {},\n  \"threads\": {},\n  \"seed_key\": \"{:#x}\",\n  \"sample_every\": {},\n  \"wall_ms\": {:.1},\n  \"hanchans\": {},\n  \"hanchan_per_second\": {:.4},\n  \"hanchan_per_hour\": {:.1},\n  \"decisions_per_second_estimate\": {:.1},\n  \"rank_counts\": [{}, {}, {}, {}],\n  \"average_rank\": {:.4},\n  \"encode_samples\": {},\n  \"obs_v4_ms_per_decision\": {:.4},\n  \"obs_v3_ms_per_decision\": {:.4},\n  \"obs_compact_ms_per_decision\": {:.4},\n  \"mask_mismatches\": {},\n  \"average_legal_options\": {:.3},\n  \"scores_total\": {}\n}}",
         report.sets,
         report.threads,
         report.key,
@@ -274,6 +298,8 @@ pub fn report_to_json(report: &RiichiBenchReport) -> String {
         report.encode_samples,
         report.obs_v4_ms,
         report.obs_v3_ms,
+        report.obs_compact_ms,
+        report.mask_mismatches,
         report.average_legal_options,
         report.scores_total
     )

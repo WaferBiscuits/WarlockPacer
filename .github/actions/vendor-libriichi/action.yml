@@ -24,9 +24,12 @@ runs:
           git -C third_party/Mortal fetch -q origin '+refs/heads/*:refs/remotes/origin/*'
         fi
         git -C third_party/Mortal checkout -q "$commit"
+        cp patches/libriichi_compact_obs.rs third_party/Mortal/libriichi/src/state/compact_obs.rs
+        sed -i 's|^mod agent_helper;|mod agent_helper;\nmod compact_obs;|' third_party/Mortal/libriichi/src/state/mod.rs
         sed -i 's|^mod arena;|pub mod arena;|' third_party/Mortal/libriichi/src/lib.rs
         sed -i 's|^pub use board::Board;|pub use board::Board;\npub use game::{BatchGame, Index};|' third_party/Mortal/libriichi/src/arena/mod.rs
         sed -i 's|^use one_vs_three::OneVsThree;|pub use one_vs_three::OneVsThree;|' third_party/Mortal/libriichi/src/arena/mod.rs
+        grep -q '^mod compact_obs;' third_party/Mortal/libriichi/src/state/mod.rs
         grep -q '^pub mod arena;' third_party/Mortal/libriichi/src/lib.rs
         grep -q 'pub use one_vs_three::OneVsThree;' third_party/Mortal/libriichi/src/arena/mod.rs
         grep -q 'pub use game::{BatchGame, Index};' third_party/Mortal/libriichi/src/arena/mod.rs

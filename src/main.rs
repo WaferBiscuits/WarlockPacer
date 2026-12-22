@@ -203,9 +203,12 @@ mod tests {
 
     #[test]
     fn riichi_self_play_is_symmetric_around_two_point_five() {
-        let report = riichi_bench::run_riichi_bench(2, 1, riichi_bench::DEFAULT_KEY, 0)
+        let report = riichi_bench::run_riichi_bench(2, 1, riichi_bench::DEFAULT_KEY, 64)
             .expect("riichi bench failed");
         assert_eq!(report.hanchans, 8);
+        assert!(report.encode_samples > 0);
+        assert_eq!(report.mask_mismatches, 0);
+        assert!(report.average_legal_options > 0.0 && report.average_legal_options <= 46.0);
         assert_eq!(report.rank_counts.iter().sum::<u64>(), 32);
         assert!((report.average_rank - 2.5).abs() < 1e-9);
         assert!(report.hanchan_per_second > 0.0);
