@@ -23,6 +23,10 @@ on:
         description: "seed key (hex ok)"
         required: false
         default: "d5dfaa4cef265cd7"
+      mode:
+        description: "mortal = fast-vs-fast, student = trained checkpoint vs mortal"
+        required: false
+        default: "mortal"
 
 jobs:
   arena:
@@ -80,11 +84,17 @@ jobs:
           SETS: ${{ inputs.sets }}
           SEED: ${{ inputs.seed }}
           KEY: ${{ inputs.key }}
+          MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
+          binary=./target/x86_64-unknown-linux-gnu/release/jong4c
+          if [ "$MODE" = "student" ]; then
+            command="$binary arena-student \"$CHALLENGER_PATH\" \"$CHAMPION_PATH\" \"$SETS\" \"$SEED\" \"$KEY\""
+          else
+            command="$binary arena \"$CHALLENGER_PATH\" \"$CHAMPION_PATH\" \"$SETS\" \"$SEED\" \"$KEY\""
+          fi
           RAYON_NUM_THREADS=4 timeout --signal=TERM --kill-after=60 "5400s" \
-            ./target/x86_64-unknown-linux-gnu/release/jong4c arena \
-              "$CHALLENGER_PATH" "$CHAMPION_PATH" "$SETS" "$SEED" "$KEY" \
+            bash -c "$command" \
             > out/arena_report.json 2> out/arena_time.txt || {
               tail -n 40 out/arena_time.txt >&2
               exit 1
