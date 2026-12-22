@@ -256,9 +256,10 @@ impl MortalNet {
         let hidden = mish(&hidden)?;
         let batch = hidden.dim(0)?;
         let flat = hidden.reshape((batch, TAIL_CHANNELS * MORTAL_TILES))?;
-        let phi = flat
+        let projected = flat
             .matmul(&self.linear_tail)?
             .broadcast_add(&self.linear_tail_bias)?;
+        let phi = mish(&projected)?;
         Ok((stem_out, first_block, phi))
     }
 
