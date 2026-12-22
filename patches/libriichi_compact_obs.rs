@@ -94,10 +94,8 @@ impl PlayerState {
                     planes[[row + player, tile.deaka().as_usize()]] = 1.0;
                 }
             }
-            for ankan in self.ankan_overview[player].iter() {
-                for tile in ankan.iter() {
-                    planes[[38 + player, tile.deaka().as_usize()]] = 1.0;
-                }
+            for tile in self.ankan_overview[player].iter() {
+                planes[[38 + player, tile.deaka().as_usize()]] = 1.0;
             }
         }
 
