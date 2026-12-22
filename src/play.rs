@@ -115,7 +115,7 @@ impl FastBatchAgent {
     }
 }
 
-fn action_to_event(action: usize, actor: u8, state: &PlayerState) -> Result<Event> {
+pub(crate) fn action_to_event(action: usize, actor: u8, state: &PlayerState) -> Result<Event> {
     let akas = state.akas_in_hand();
     let cans = state.last_cans();
     let event = match action {
@@ -386,7 +386,7 @@ pub struct ArenaOptions {
     pub sets: u64,
 }
 
-fn ranks_from_results(results: &[GameResult]) -> ([u64; SEAT_SPLITS], f64, f64) {
+pub(crate) fn ranks_from_results(results: &[GameResult]) -> ([u64; SEAT_SPLITS], f64, f64) {
     let mut counts = [0u64; SEAT_SPLITS];
     let mut challenger_total = 0.0f64;
     let mut champion_total = 0.0f64;

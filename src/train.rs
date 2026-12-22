@@ -789,6 +789,36 @@ fn build_distillation_loss(
         + kl.affine(weight * options.temperature * options.temperature, 0.0)?)?)
 }
 
+pub fn load_student(path: &Path) -> Result<ConvFormer> {
+    let device = Device::Cpu;
+    let model = ConvFormer::new(shape_s_2m(PLANES, SCALARS), &device)?;
+    let (tensors, _) = load_checkpoint(path, &device)?;
+    for (index, var) in model.all_vars().iter().enumerate() {
+        let name = format!("w{index}");
+        let tensor = tensors
+            .get(&name)
+            .ok_or_else(|| anyhow!("student checkpoint is missing {name}"))?;
+        var.set(tensor)?;
+    }
+    Ok(model)
+}
+
+pub fn slot43_to_slot46(slot: usize) -> usize {
+    match slot {
+        0..=33 => slot,
+        34 => 37,
+        35 => 38,
+        36 => 39,
+        37 => 40,
+        38 => 41,
+        39 => 42,
+        40 => 43,
+        41 => 44,
+        42 => 45,
+        _ => 45,
+    }
+}
+
 struct CheckpointMeta {
     step: usize,
     ordinal: u32,
