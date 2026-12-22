@@ -43,7 +43,7 @@ on:
 jobs:
   label:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
         with:
