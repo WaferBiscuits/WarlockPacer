@@ -58,29 +58,40 @@ def main():
 
     obs = torch.randn(1, in_channels, 34)
     mask = torch.ones(1, 46, dtype=torch.bool)
-    latencies = []
-    with torch.inference_mode():
-        for _ in range(20):
-            phi = brain(obs)
-            _ = dqn(phi, mask)
-        for _ in range(200):
+    batch = 256
+    batch_obs = torch.randn(batch, in_channels, 34)
+    batch_mask = torch.ones(batch, 46, dtype=torch.bool)
+
+    sweep = []
+    for thread_count in (1, 2, 4):
+        torch.set_num_threads(thread_count)
+        latencies = []
+        with torch.inference_mode():
+            for _ in range(10):
+                phi = brain(obs)
+                _ = dqn(phi, mask)
+            for _ in range(100):
+                started = time.perf_counter()
+                phi = brain(obs)
+                _ = dqn(phi, mask)
+                latencies.append((time.perf_counter() - started) * 1000.0)
+            rounds = 5
             started = time.perf_counter()
-            phi = brain(obs)
-            _ = dqn(phi, mask)
-            latencies.append((time.perf_counter() - started) * 1000.0)
+            for _ in range(rounds):
+                phi = brain(batch_obs)
+                _ = dqn(phi, batch_mask)
+            batch_elapsed = time.perf_counter() - started
+        latencies.sort()
+        sweep.append(
+            {
+                "threads": thread_count,
+                "batch1_p50_ms": percentile(latencies, 0.50),
+                "batch1_p95_ms": percentile(latencies, 0.95),
+                "batch1_mean_ms": statistics.fmean(latencies),
+                "batch256_states_per_second": (batch * rounds) / batch_elapsed,
+            }
+        )
 
-        batch = 256
-        batch_obs = torch.randn(batch, in_channels, 34)
-        batch_mask = torch.ones(batch, 46, dtype=torch.bool)
-        rounds = 5
-        started = time.perf_counter()
-        for _ in range(rounds):
-            phi = brain(batch_obs)
-            _ = dqn(phi, batch_mask)
-        batch_elapsed = time.perf_counter() - started
-        states_per_second = (batch * rounds) / batch_elapsed
-
-    latencies.sort()
     report = {
         "checkpoint": Path(checkpoint).name,
         "in_channels": in_channels,
@@ -88,11 +99,7 @@ def main():
         "num_blocks": num_blocks,
         "parameter_count": parameter_count,
         "torch_version": torch.__version__,
-        "threads": torch.get_num_threads(),
-        "batch1_p50_ms": percentile(latencies, 0.50),
-        "batch1_p95_ms": percentile(latencies, 0.95),
-        "batch1_mean_ms": statistics.fmean(latencies),
-        "batch256_states_per_second": states_per_second,
+        "threads_sweep": sweep,
     }
     Path(report_path).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     print(json.dumps(report, indent=2))
