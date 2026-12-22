@@ -762,9 +762,10 @@ fn build_distillation_loss(
             if record.slots[index] == u8::MAX {
                 continue;
             }
-            let Some(slot) = map_slot(record.slots[index] as usize) else {
+            let slot = record.slots[index] as usize;
+            if slot >= OUR_SLOTS {
                 continue;
-            };
+            }
             if !record.logits[index].is_finite() {
                 continue;
             }

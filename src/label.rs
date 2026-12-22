@@ -15,6 +15,7 @@ use riichi::mjai::Event;
 use riichi::state::PlayerState;
 
 use crate::mortal_fast::MortalFast;
+use crate::train::{event_slot, map_slot, merge_mask};
 
 const HANCHAN_KYOKU_FIRST: i8 = 0;
 const SEATS: usize = 4;
@@ -24,6 +25,7 @@ const LABEL_MAGIC: &[u8; 8] = b"J4CLBL01";
 const PLANES: usize = 1012;
 const TILES: usize = 34;
 const SLOTS: usize = 46;
+const OUR_SLOTS: usize = 43;
 
 #[derive(Default)]
 pub struct LabelReport {
@@ -177,7 +179,20 @@ fn label_game(
     for event in events {
         if let Some(actor) = event.actor() {
             let compact_mask = seats[usize::from(actor)].encode_obs_compact(false).2;
-            if !compact_mask.iter().any(|legal| *legal) {
+            let merged = merge_mask(compact_mask.as_slice().unwrap_or(&[]));
+            if !merged.iter().any(|value| *value > 0.0) {
+                for seat in seats.iter_mut() {
+                    seat.update_with_keep_cans(event, true)?;
+                }
+                continue;
+            }
+            let Some(action_slot) = event_slot(event) else {
+                for seat in seats.iter_mut() {
+                    seat.update_with_keep_cans(event, true)?;
+                }
+                continue;
+            };
+            if merged[action_slot] <= 0.0 {
                 for seat in seats.iter_mut() {
                     seat.update_with_keep_cans(event, true)?;
                 }
@@ -198,24 +213,22 @@ fn label_game(
             for (slot, legal) in mask_values.iter_mut().enumerate() {
                 *legal = if mask[slot] { 1.0 } else { 0.0 };
             }
-            if mask_values.iter().any(|value| *value > 0.0) {
-                let mut legal = Vec::with_capacity(SLOTS);
-                for slot in 0..SLOTS {
-                    if mask_values[slot] > 0.0 {
-                        legal.push(slot);
-                    }
+            let mut legal: Vec<usize> = Vec::with_capacity(OUR_SLOTS);
+            for slot in 0..OUR_SLOTS {
+                if merged[slot] > 0.0 {
+                    legal.push(slot);
                 }
-                pending.push(PendingState {
-                    planes: planes
-                        .as_slice()
-                        .ok_or_else(|| anyhow!("plane array is not contiguous"))?
-                        .to_vec(),
-                    mask: mask_values,
-                    legal,
-                });
-                if pending.len() >= chunk {
-                    kept_total += flush(&mut pending, &mut records, teacher, stats)?;
-                }
+            }
+            pending.push(PendingState {
+                planes: planes
+                    .as_slice()
+                    .ok_or_else(|| anyhow!("plane array is not contiguous"))?
+                    .to_vec(),
+                mask: mask_values,
+                legal,
+            });
+            if pending.len() >= chunk {
+                kept_total += flush(&mut pending, &mut records, teacher, stats)?;
             }
         }
         for seat in seats.iter_mut() {
@@ -262,10 +275,26 @@ fn flush(
     let mut kept_count = 0u64;
     for (index, item) in pending.iter().enumerate() {
         let row = &q[index * SLOTS..(index + 1) * SLOTS];
+        let mut folded = [f32::NEG_INFINITY; OUR_SLOTS];
+        for slot in 0..SLOTS {
+            if item.mask[slot] <= 0.0 {
+                continue;
+            }
+            let Some(target) = map_slot(slot) else {
+                continue;
+            };
+            if target >= OUR_SLOTS {
+                continue;
+            }
+            if row[slot].total_cmp(&folded[target]).is_gt() {
+                folded[target] = row[slot];
+            }
+        }
         let mut pairs: Vec<(f32, u8)> = item
             .legal
             .iter()
-            .map(|slot| (row[*slot], *slot as u8))
+            .map(|slot| (folded[*slot], *slot as u8))
+            .filter(|(value, _)| value.is_finite())
             .collect();
         pairs.sort_by(|left, right| {
             right
