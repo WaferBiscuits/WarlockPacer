@@ -54,7 +54,7 @@ struct BlockParams {
     down: Var,
 }
 
-struct ConvFormer {
+pub struct ConvFormer {
     shape: ModelShape,
     stem: Var,
     conv_left: Var,
@@ -115,7 +115,7 @@ fn swi_glu(x: &Tensor, gate: &Var, up: &Var, down: &Var) -> Result<Tensor> {
 }
 
 impl ConvFormer {
-    fn new(shape: ModelShape, dev: &Device) -> Result<Self> {
+    pub fn new(shape: ModelShape, dev: &Device) -> Result<Self> {
         let d = shape.d_model;
         let ffn = shape.ffn_hidden;
         let mut rng = 0x5eed_1234_abcd_9876u64;
@@ -161,6 +161,10 @@ impl ConvFormer {
         Ok(model)
     }
 
+    pub fn param_count_value(&self) -> usize {
+        self.param_count
+    }
+
     fn count_parameters(&self) -> Result<usize> {
         let mut total = 0usize;
         for var in self.all_vars() {
@@ -169,7 +173,7 @@ impl ConvFormer {
         Ok(total)
     }
 
-    fn all_vars(&self) -> Vec<&Var> {
+    pub fn all_vars(&self) -> Vec<&Var> {
         let mut vars = vec![
             &self.stem,
             &self.conv_left,
@@ -246,7 +250,7 @@ impl ConvFormer {
         Ok((x + projected)?)
     }
 
-    fn forward(&self, planes: &Tensor, scalars: &Tensor, dev: &Device) -> Result<Tensor> {
+    pub fn forward(&self, planes: &Tensor, scalars: &Tensor, dev: &Device) -> Result<Tensor> {
         let mut hidden = self.stem_forward(planes, scalars, dev)?;
         for block in &self.blocks {
             hidden = self.attention(&hidden, block, dev)?;

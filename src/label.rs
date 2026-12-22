@@ -25,18 +25,11 @@ const PLANES: usize = 1012;
 const TILES: usize = 34;
 const SLOTS: usize = 46;
 
-struct PendingState {
-    planes: Vec<f32>,
-    mask: [f32; SLOTS],
-    ordinal: u32,
-}
-
 #[derive(Default)]
 pub struct LabelReport {
     pub shard: String,
     pub hanchan: u64,
     pub decisions: u64,
-    pub encoded: u64,
     pub written: u64,
     pub replay_failures: u64,
     pub parse_failures: u64,
@@ -48,6 +41,7 @@ pub struct LabelReport {
     pub simd: String,
     pub batches: u64,
     pub avg_legal_kept: f32,
+    pub threads: usize,
 }
 
 impl LabelReport {
@@ -57,9 +51,9 @@ impl LabelReport {
                 "{{\n",
                 "  \"shard\": \"{}\",\n",
                 "  \"simd\": \"{}\",\n",
+                "  \"threads\": {},\n",
                 "  \"hanchan\": {},\n",
                 "  \"decisions\": {},\n",
-                "  \"encoded\": {},\n",
                 "  \"written\": {},\n",
                 "  \"replay_failures\": {},\n",
                 "  \"parse_failures\": {},\n",
@@ -75,9 +69,9 @@ impl LabelReport {
             ),
             self.shard,
             self.simd,
+            self.threads,
             self.hanchan,
             self.decisions,
-            self.encoded,
             self.written,
             self.replay_failures,
             self.parse_failures,
@@ -90,6 +84,26 @@ impl LabelReport {
             self.states_per_second,
             self.avg_legal_kept
         )
+    }
+}
+
+struct LabelStats {
+    encode_nanos: AtomicU64,
+    infer_nanos: AtomicU64,
+    encoded: AtomicU64,
+    batches: AtomicU64,
+    kept_sum: AtomicU64,
+}
+
+impl LabelStats {
+    fn new() -> Self {
+        Self {
+            encode_nanos: AtomicU64::new(0),
+            infer_nanos: AtomicU64::new(0),
+            encoded: AtomicU64::new(0),
+            batches: AtomicU64::new(0),
+            kept_sum: AtomicU64::new(0),
+        }
     }
 }
 
@@ -124,27 +138,26 @@ fn int8_at(array: &dyn Array, row: usize) -> Result<i8> {
 fn to_half_bits(value: f32) -> u16 {
     let bits = value.to_bits();
     let sign = (bits >> 16) & 0x8000;
-    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
     let mantissa = bits & 0x7f_ffff;
-    if exp <= 0 {
+    if exponent <= 0 {
         return sign as u16;
     }
-    if exp >= 0x1f {
+    if exponent >= 0x1f {
         return (sign | 0x7c00) as u16;
     }
-    let half_mantissa = mantissa >> 13;
-    (sign | ((exp as u32) << 10) | half_mantissa) as u16
+    (sign | ((exponent as u32) << 10) | (mantissa >> 13)) as u16
 }
 
 struct GameOutcome {
     records: Vec<u8>,
     decisions: u64,
+    kept: u64,
 }
 
 fn label_game(
     events: &[Event],
     teacher: &MortalFast,
-    start_ordinal: u32,
     chunk: usize,
     stats: &LabelStats,
 ) -> Result<GameOutcome> {
@@ -155,73 +168,16 @@ fn label_game(
         PlayerState::new(3),
     ];
     let mut pending: Vec<PendingState> = Vec::with_capacity(chunk);
-    let mut records: Vec<u8> = Vec::new();
-    let mut ordinal = start_ordinal;
-    let mut decisions = 0u64;
-
-    let flush = |pending: &mut Vec<PendingState>,
-                 records: &mut Vec<u8>,
-                 stats: &LabelStats|
-     -> Result<()> {
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let count = pending.len();
-        let mut planes = Vec::with_capacity(count * PLANES * TILES);
-        let mut masks = Vec::with_capacity(count * SLOTS);
-        for item in pending.iter() {
-            planes.extend_from_slice(&item.planes);
-            masks.extend_from_slice(&item.mask);
-        }
-        let started = Instant::now();
-        let q = teacher.q_values(&planes, &masks, count)?;
-        stats.infer_nanos.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        stats.batches.fetch_add(1, Ordering::Relaxed);
-
-        for (index, item) in pending.iter().enumerate() {
-            let q_row = &q[index * SLOTS..(index + 1) * SLOTS];
-            let mut pairs: Vec<(f32, u8)> = Vec::with_capacity(SLOTS);
-            for slot in 0..SLOTS {
-                if item.mask[slot] > 0.0 {
-                    pairs.push((q_row[slot], slot as u8));
-                }
-            }
-            if pairs.is_empty() {
-                continue;
-            }
-            pairs.sort_by(|left, right| {
-                right
-                    .0
-                    .partial_cmp(&left.0)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(left.1.cmp(&right.1))
-            });
-            let kept = pairs.len().min(TOP_K);
-            stats.record_topk(kept as u64);
-            let value = pairs[0].0;
-
-            records.extend_from_slice(&item.ordinal.to_le_bytes());
-            for index in 0..TOP_K {
-                let slot = if index < kept { pairs[index].1 } else { 0xff };
-                records.push(slot);
-            }
-            for index in 0..TOP_K {
-                let logit = if index < kept { pairs[index].0 } else { f32::NEG_INFINITY };
-                records.extend_from_slice(&to_half_bits(logit).to_le_bytes());
-            }
-            records.extend_from_slice(&to_half_bits(value).to_le_bytes());
-            records.extend_from_slice(&[0u8, 0u8]);
-        }
-        stats.encoded.fetch_add(count as u64, Ordering::Relaxed);
-        pending.clear();
-        Ok(())
-    };
+    let mut records = Vec::new();
+    let mut kept_total = 0u64;
 
     for event in events {
         if let Some(actor) = event.actor() {
             let started = Instant::now();
-            let (planes, mask) = seats[actor as usize].encode_obs(4, false);
-            stats.encode_nanos.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let (planes, mask) = seats[usize::from(actor)].encode_obs(4, false);
+            stats
+                .encode_nanos
+                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             ensure!(
                 planes.len() == PLANES * TILES,
                 "unexpected plane count {}",
@@ -229,60 +185,123 @@ fn label_game(
             );
             ensure!(mask.len() == SLOTS, "unexpected mask length {}", mask.len());
             let mut mask_values = [0.0f32; SLOTS];
-            for slot in 0..SLOTS {
-                mask_values[slot] = if mask[slot] { 1.0 } else { 0.0 };
+            for (slot, legal) in mask_values.iter_mut().enumerate() {
+                *legal = if mask[slot] { 1.0 } else { 0.0 };
             }
-            let (planes_vec, planes_offset) = planes.into_raw_vec_and_offset();
-            ensure!(
-                planes_offset.unwrap_or(0) == 0,
-                "encoder returned an offset plane buffer"
-            );
-            pending.push(PendingState {
-                planes: planes_vec,
-                mask: mask_values,
-                ordinal,
-            });
-            ordinal += 1;
-            decisions += 1;
-            if pending.len() >= chunk {
-                flush(&mut pending, &mut records, stats)?;
+            if mask_values.iter().any(|value| *value > 0.0) {
+                let mut legal = Vec::with_capacity(SLOTS);
+                for slot in 0..SLOTS {
+                    if mask_values[slot] > 0.0 {
+                        legal.push(slot);
+                    }
+                }
+                pending.push(PendingState {
+                    planes: planes
+                        .as_slice()
+                        .ok_or_else(|| anyhow!("plane array is not contiguous"))?
+                        .to_vec(),
+                    mask: mask_values,
+                    legal,
+                });
+                if pending.len() >= chunk {
+                    kept_total += flush(&mut pending, &mut records, teacher, stats)?;
+                }
             }
         }
         for seat in seats.iter_mut() {
             seat.update_with_keep_cans(event, true)?;
         }
     }
-    flush(&mut pending, &mut records, stats)?;
-    Ok(GameOutcome { records, decisions })
+    kept_total += flush(&mut pending, &mut records, teacher, stats)?;
+    Ok(GameOutcome {
+        records,
+        decisions: kept_total,
+        kept: kept_total,
+    })
 }
 
-struct LabelStats {
-    encode_nanos: AtomicU64,
-    infer_nanos: AtomicU64,
-    encoded: AtomicU64,
-    batches: AtomicU64,
-    topk_sum: AtomicU64,
+struct PendingState {
+    planes: Vec<f32>,
+    mask: [f32; SLOTS],
+    legal: Vec<usize>,
 }
 
-impl LabelStats {
-    fn new() -> Self {
-        Self {
-            encode_nanos: AtomicU64::new(0),
-            infer_nanos: AtomicU64::new(0),
-            encoded: AtomicU64::new(0),
-            batches: AtomicU64::new(0),
-            topk_sum: AtomicU64::new(0),
+fn flush(
+    pending: &mut Vec<PendingState>,
+    records: &mut Vec<u8>,
+    teacher: &MortalFast,
+    stats: &LabelStats,
+) -> Result<u64> {
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let count = pending.len();
+    let mut planes = Vec::with_capacity(count * PLANES * TILES);
+    let mut masks = Vec::with_capacity(count * SLOTS);
+    for item in pending.iter() {
+        planes.extend_from_slice(&item.planes);
+        masks.extend_from_slice(&item.mask);
+    }
+    let started = Instant::now();
+    let q = teacher.q_values(&planes, &masks, count)?;
+    stats
+        .infer_nanos
+        .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    stats.batches.fetch_add(1, Ordering::Relaxed);
+
+    let mut kept_count = 0u64;
+    for (index, item) in pending.iter().enumerate() {
+        let row = &q[index * SLOTS..(index + 1) * SLOTS];
+        let mut pairs: Vec<(f32, u8)> = item
+            .legal
+            .iter()
+            .map(|slot| (row[*slot], *slot as u8))
+            .collect();
+        pairs.sort_by(|left, right| {
+            right
+                .0
+                .partial_cmp(&left.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(left.1.cmp(&right.1))
+        });
+        let kept = pairs.len().min(TOP_K);
+        if kept == 0 {
+            continue;
         }
+        stats.kept_sum.fetch_add(kept as u64, Ordering::Relaxed);
+        let best = pairs[0].0;
+        records.extend_from_slice(&0u32.to_le_bytes());
+        for slot_index in 0..TOP_K {
+            records.push(if slot_index < kept {
+                pairs[slot_index].1
+            } else {
+                0xff
+            });
+        }
+        for slot_index in 0..TOP_K {
+            let logit = if slot_index < kept {
+                pairs[slot_index].0
+            } else {
+                f32::NEG_INFINITY
+            };
+            records.extend_from_slice(&to_half_bits(logit).to_le_bytes());
+        }
+        records.extend_from_slice(&to_half_bits(best).to_le_bytes());
+        records.extend_from_slice(&[0u8, 0u8]);
+        kept_count += 1;
     }
-
-    fn record_topk(&self, kept: u64) {
-        self.topk_sum.fetch_add(kept, Ordering::Relaxed);
-    }
+    stats
+        .encoded
+        .fetch_add(kept_count, Ordering::Relaxed);
+    pending.clear();
+    Ok(kept_count)
 }
 
 pub struct LabelOptions {
     pub chunk: usize,
     pub max_states: u64,
+    pub threads: usize,
+    pub max_hanchan: u64,
 }
 
 impl Default for LabelOptions {
@@ -290,6 +309,8 @@ impl Default for LabelOptions {
         Self {
             chunk: 64,
             max_states: 0,
+            threads: 4,
+            max_hanchan: 0,
         }
     }
 }
@@ -304,18 +325,21 @@ pub fn run_label(
     let mut report = LabelReport {
         shard: shard.display().to_string(),
         simd: teacher.simd_name().to_string(),
+        threads: options.threads,
         ..LabelReport::default()
     };
 
     let file = File::open(shard).with_context(|| format!("open {}", shard.display()))?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file).context("parquet footer")?;
-    let batch_rows = builder.metadata().row_group(0).num_rows().clamp(1, 32) as usize;
+    let rows = builder.metadata().row_group(0).num_rows().clamp(1, 32) as usize;
     let reader = builder
-        .with_batch_size(batch_rows)
+        .with_batch_size(rows)
         .build()
         .context("record batch reader")?;
 
-    let mut writer = BufWriter::new(File::create(out).with_context(|| format!("create {}", out.display()))?);
+    let mut writer = BufWriter::new(
+        File::create(out).with_context(|| format!("create {}", out.display()))?,
+    );
     writer.write_all(LABEL_MAGIC)?;
     writer.write_all(&(RECORD_BYTES as u32).to_le_bytes())?;
     writer.write_all(&(TOP_K as u32).to_le_bytes())?;
@@ -323,27 +347,26 @@ pub fn run_label(
 
     let stats = LabelStats::new();
     let wall = Instant::now();
-    let mut ordinal = 0u32;
     let mut stop = false;
 
     for batch in reader {
-        let batch = batch.context("read batch")?;
-        let kyoku_index = column(&batch, "kyoku_first")?;
-        let events_index = column(&batch, "events")?;
-        let kyoku = batch.column(kyoku_index).as_ref();
-        let events_column = batch.column(events_index).as_ref();
         if stop {
             break;
         }
+        if options.max_hanchan != 0 && report.hanchan >= options.max_hanchan {
+            break;
+        }
+        let batch = batch.context("read batch")?;
+        let kyoku = batch.column(column(&batch, "kyoku_first")?).as_ref();
+        let events_column = batch.column(column(&batch, "events")?).as_ref();
 
         let mut games: Vec<Vec<Event>> = Vec::new();
-        let mut parsed_failures = 0u64;
         for row in 0..batch.num_rows() {
             if int8_at(kyoku, row)? != HANCHAN_KYOKU_FIRST {
                 continue;
             }
             let payload = string_at(events_column, row)?;
-            let mut events = Vec::new();
+            let mut parsed = Vec::new();
             let mut bad = false;
             for line in payload.lines() {
                 let trimmed = line.trim();
@@ -351,7 +374,7 @@ pub fn run_label(
                     continue;
                 }
                 match serde_json::from_str::<Event>(trimmed) {
-                    Ok(event) => events.push(event),
+                    Ok(event) => parsed.push(event),
                     Err(_) => {
                         bad = true;
                         break;
@@ -359,53 +382,47 @@ pub fn run_label(
                 }
             }
             if bad {
-                parsed_failures += 1;
+                report.parse_failures += 1;
                 continue;
             }
-            games.push(events);
+            games.push(parsed);
         }
-        report.parse_failures += parsed_failures;
         if games.is_empty() {
             continue;
         }
 
-        let mut spans: Vec<u32> = Vec::with_capacity(games.len());
-        for game in games.iter() {
-            spans.push(ordinal);
-            let decisions = game.iter().filter(|e| e.actor().is_some()).count() as u32;
-            ordinal = ordinal.saturating_add(decisions);
-        }
-
         let outcomes: Vec<Result<GameOutcome>> = games
             .par_iter()
-            .zip(spans.par_iter())
-            .map(|(events, start)| label_game(events, &teacher, *start, options.chunk, &stats))
+            .map(|events| label_game(events, &teacher, options.chunk, &stats))
             .collect();
 
-        let mut chunks: Vec<(u32, Vec<u8>)> = Vec::with_capacity(outcomes.len());
-        for (index, outcome) in outcomes.into_iter().enumerate() {
+        let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(outcomes.len());
+        for outcome in outcomes {
             match outcome {
                 Ok(value) => {
                     report.hanchan += 1;
-                    report.decisions += value.decisions;
-                    chunks.push((spans[index], value.records));
+                    chunks.push(value.records);
                 }
                 Err(_) => report.replay_failures += 1,
             }
         }
-        chunks.sort_by_key(|entry| entry.0);
-        for (_, bytes) in chunks {
-            if options.max_states != 0 && report.written >= options.max_states {
-                stop = true;
-                break;
-            }
+
+        for mut bytes in chunks {
             let records = bytes.len() / RECORD_BYTES;
+            if records == 0 {
+                continue;
+            }
             let allowed = if options.max_states == 0 {
                 records as u64
             } else {
                 (options.max_states - report.written).min(records as u64)
             };
             let keep = (allowed as usize) * RECORD_BYTES;
+            for index in 0..allowed as usize {
+                let base = index * RECORD_BYTES;
+                let ordinal = (report.written + index as u64) as u32;
+                bytes[base..base + 4].copy_from_slice(&ordinal.to_le_bytes());
+            }
             writer.write_all(&bytes[..keep])?;
             report.written += allowed;
             if allowed < records as u64 {
@@ -413,20 +430,23 @@ pub fn run_label(
                 break;
             }
         }
+        if options.max_hanchan != 0 && report.hanchan >= options.max_hanchan {
+            stop = true;
+        }
     }
 
     writer.flush()?;
     drop(writer);
     report.bytes_written = std::fs::metadata(out).map(|meta| meta.len()).unwrap_or(0);
+    report.decisions = stats.encoded.load(Ordering::Relaxed);
     report.wall_seconds = wall.elapsed().as_secs_f64();
     report.encode_seconds = stats.encode_nanos.load(Ordering::Relaxed) as f64 / 1e9;
     report.infer_seconds = stats.infer_nanos.load(Ordering::Relaxed) as f64 / 1e9;
-    report.encoded = stats.encoded.load(Ordering::Relaxed);
     report.batches = stats.batches.load(Ordering::Relaxed);
-    report.avg_legal_kept = if report.encoded == 0 {
+    report.avg_legal_kept = if report.written == 0 {
         0.0
     } else {
-        stats.topk_sum.load(Ordering::Relaxed) as f32 / report.encoded as f32
+        stats.kept_sum.load(Ordering::Relaxed) as f32 / report.written as f32
     };
     report.states_per_second = if report.wall_seconds > 0.0 {
         report.written as f64 / report.wall_seconds

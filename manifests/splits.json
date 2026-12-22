@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "frozen_at": "2026-12-23",
+  "obs_hash": "obs_v1:v1",
+  "measured_by": "jong4c tenhou-scan (pure rust parquet + libriichi replay)",
+  "shards": {
+    "data/tenhou-00000.parquet": {
+      "bytes": 296779243,
+      "rows": 92000,
+      "hanchan": 92000,
+      "east_only_skipped": 0,
+      "decisions": 97468507,
+      "states_per_hanchan": 1059.44,
+      "replay_failures": 0,
+      "sources": {
+        "nanfeng": 92000
+      }
+    },
+    "data/tenhou-new-00000.parquet": {
+      "bytes": 305900000,
+      "rows": 96000,
+      "hanchan": 96000,
+      "east_only_skipped": 0,
+      "decisions": 100781555,
+      "states_per_hanchan": 1049.81,
+      "replay_failures": 0,
+      "sources": {
+        "tenhou_new": 96000
+      }
+    }
+  },
+  "splits": {
+    "D0": {
+      "shard": "data/tenhou-00000.parquet",
+      "hanchan": 18000,
+      "decision_range": [
+        0,
+        19069872
+      ],
+      "purpose": "M1 pure BC baseline and distillation smoke"
+    },
+    "train_full": {
+      "shards": [
+        "data/tenhou-00000.parquet",
+        "data/tenhou-00001.parquet",
+        "data/tenhou-00002.parquet",
+        "data/tenhou-00003.parquet",
+        "data/tenhou-00004.parquet",
+        "data/tenhou-00005.parquet",
+        "data/tenhou-00006.parquet",
+        "data/tenhou-00007.parquet",
+        "data/tenhou-00008.parquet",
+        "data/tenhou-00009.parquet",
+        "data/tenhou-00010.parquet",
+        "data/tenhou-00011.parquet",
+        "data/tenhou-00012.parquet",
+        "data/tenhou-00013.parquet",
+        "data/tenhou-00014.parquet",
+        "data/tenhou-00015.parquet"
+      ]
+    },
+    "val": {
+      "shard": "data/tenhou-new-00000.parquet",
+      "hanchan_range": [
+        0,
+        5000
+      ],
+      "decision_range": [
+        0,
+        5249050
+      ]
+    },
+    "test": {
+      "shard": "data/tenhou-new-00000.parquet",
+      "hanchan_range": [
+        5000,
+        10000
+      ],
+      "decision_range": [
+        5249050,
+        10498100
+      ],
+      "note": "never used for training or early stopping"
+    }
+  },
+  "invariants": [
+    "val/test come from tenhou-new shards only and never overlap train_full",
+    "D0 is a strict prefix of data/tenhou-00000.parquet",
+    "all splits filtered with kyoku_first == 0",
+    "decision ordinals are counted per filtered hanchan stream order"
+  ]
+}

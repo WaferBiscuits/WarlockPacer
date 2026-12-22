@@ -6,6 +6,7 @@ mod hf_fetch;
 mod label;
 mod riichi_bench;
 mod tenhou;
+mod train;
 mod mortal_fast;
 mod mortal_net;
 mod sha256;
@@ -111,18 +112,19 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "mortal-label" => {
-            let shard = args
-                .next()
-                .ok_or_else(|| "usage: mortal-label <shard.parquet> <out.bin> <weights.safetensors> [chunk] [max_states]".to_string())?;
-            let out = args
-                .next()
-                .ok_or_else(|| "usage: mortal-label <shard.parquet> <out.bin> <weights.safetensors> [chunk] [max_states]".to_string())?;
-            let weights = args
-                .next()
-                .ok_or_else(|| "usage: mortal-label <shard.parquet> <out.bin> <weights.safetensors> [chunk] [max_states]".to_string())?;
+            let shard = args.next().ok_or_else(usage_label)?;
+            let out = args.next().ok_or_else(usage_label)?;
+            let weights = args.next().ok_or_else(usage_label)?;
             let chunk = args.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(64);
             let max_states = args.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            let options = label::LabelOptions { chunk, max_states };
+            let max_hanchan = args.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let threads = args.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(4);
+            let options = label::LabelOptions {
+                chunk,
+                max_states,
+                threads,
+                max_hanchan,
+            };
             let report = label::run_label(
                 std::path::Path::new(&shard),
                 std::path::Path::new(&out),
@@ -130,6 +132,30 @@ fn run() -> Result<(), String> {
                 &options,
             )
             .map_err(|e| format!("label failed: {:#}", e))?;
+            println!("{}", report.to_json());
+            Ok(())
+        }
+        "train" => {
+            let shard = args.next().ok_or_else(usage_train)?;
+            let out_dir = args.next().ok_or_else(usage_train)?;
+            let batch = args.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(256);
+            let steps = args.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(200);
+            let lr = args.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(3e-4);
+            let labels = args.next().filter(|s| !s.is_empty() && s != "-").map(std::path::PathBuf::from);
+            let distill = args.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let resume = args.next().filter(|s| !s.is_empty() && s != "-").map(std::path::PathBuf::from);
+            let options = train::TrainOptions {
+                shard: std::path::PathBuf::from(&shard),
+                labels,
+                out_dir: std::path::PathBuf::from(&out_dir),
+                batch,
+                steps,
+                learning_rate: lr,
+                distill_weight: distill,
+                temperature: 1.0,
+                resume,
+            };
+            let report = train::run_train(&options).map_err(|e| format!("train failed: {:#}", e))?;
             println!("{}", report.to_json());
             Ok(())
         }
@@ -287,6 +313,14 @@ fn run() -> Result<(), String> {
         }
         other => Err(format!("unknown command: {}", other)),
     }
+}
+
+fn usage_label() -> String {
+    "usage: mortal-label <shard.parquet> <out.bin> <weights.safetensors> [chunk] [max_states] [max_hanchan] [threads]".to_string()
+}
+
+fn usage_train() -> String {
+    "usage: train <shard.parquet> <out_dir> [batch] [steps] [lr] [labels|-] [distill] [resume|-]".to_string()
 }
 
 fn main() -> ExitCode {

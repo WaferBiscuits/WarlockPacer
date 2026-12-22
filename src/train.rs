@@ -1,0 +1,842 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (c) 2024 Jong4C contributors
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use arrow_array::Array;
+use candle_core::{D, DType, Device, Tensor, Var};
+use candle_nn::ops::log_softmax;
+use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
+use riichi::chi_type::ChiType;
+use riichi::mjai::Event;
+use riichi::state::PlayerState;
+
+use crate::train_bench::{ConvFormer, ModelShape, shape_s_2m};
+
+pub const OUR_SLOTS: usize = 43;
+pub const PLANES: usize = 56;
+pub const SCALARS: usize = 29;
+pub const TILES: usize = 34;
+const HANCHAN_KYOKU_FIRST: i8 = 0;
+const SEATS: usize = 4;
+const LABEL_MAGIC: &[u8; 8] = b"J4CLBL01";
+const LABEL_RECORD_BYTES: usize = 32;
+const LABEL_TOP_K: usize = 8;
+const CKPT_MAGIC: &str = "J4C-TRAIN-v1";
+
+pub fn map_slot(slot: usize) -> Option<usize> {
+    match slot {
+        0..=33 => Some(slot),
+        34 => Some(4),
+        35 => Some(13),
+        36 => Some(22),
+        37..=45 => Some(slot - 3),
+        _ => None,
+    }
+}
+
+pub fn merge_mask(mask: &[bool]) -> [f32; OUR_SLOTS] {
+    let mut merged = [0.0f32; OUR_SLOTS];
+    for (slot, legal) in mask.iter().enumerate() {
+        if !*legal {
+            continue;
+        }
+        if let Some(target) = map_slot(slot) {
+            if target < OUR_SLOTS {
+                merged[target] = 1.0;
+            }
+        }
+    }
+    merged
+}
+
+pub fn event_slot(event: &Event) -> Option<usize> {
+    match event {
+        Event::Dahai { pai, .. } => Some(pai.deaka().as_usize()),
+        Event::Reach { .. } => Some(34),
+        Event::Chi { pai, consumed, .. } => Some(match ChiType::new(*consumed, *pai) {
+            ChiType::Low => 35,
+            ChiType::Mid => 36,
+            ChiType::High => 37,
+        }),
+        Event::Pon { .. } => Some(38),
+        Event::Daiminkan { .. } | Event::Ankan { .. } | Event::Kakan { .. } => Some(39),
+        Event::Hora { .. } => Some(40),
+        Event::Ryukyoku { .. } => Some(41),
+        _ => None,
+    }
+}
+
+pub struct TeacherLabel {
+    pub slots: [u8; LABEL_TOP_K],
+    pub logits: [f32; LABEL_TOP_K],
+}
+
+pub struct LabelCursor {
+    data: Vec<u8>,
+    index: usize,
+}
+
+impl LabelCursor {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut bytes = Vec::new();
+        File::open(path)
+            .with_context(|| format!("open {}", path.display()))?
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() >= 24, "label file header is truncated");
+        ensure!(&bytes[..8] == LABEL_MAGIC, "label magic mismatch");
+        let record_bytes = u32::from_le_bytes(bytes[8..12].try_into()?) as usize;
+        ensure!(
+            record_bytes == LABEL_RECORD_BYTES,
+            "unexpected label record size {record_bytes}"
+        );
+        ensure!(
+            (bytes.len() - 24) % LABEL_RECORD_BYTES == 0,
+            "label file body is not a multiple of the record size"
+        );
+        Ok(Self {
+            data: bytes,
+            index: 24,
+        })
+    }
+
+    pub fn records(&self) -> usize {
+        (self.data.len() - 24) / LABEL_RECORD_BYTES
+    }
+
+    fn rewind(&mut self) {
+        self.index = 24;
+    }
+
+    fn peek_ordinal(&self) -> Option<u32> {
+        if self.index + LABEL_RECORD_BYTES > self.data.len() {
+            return None;
+        }
+        Some(u32::from_le_bytes(
+            self.data[self.index..self.index + 4].try_into().ok()?,
+        ))
+    }
+
+    fn take(&mut self) -> Option<TeacherLabel> {
+        if self.index + LABEL_RECORD_BYTES > self.data.len() {
+            return None;
+        }
+        let base = self.index;
+        let mut slots = [0u8; LABEL_TOP_K];
+        slots.copy_from_slice(&self.data[base + 4..base + 12]);
+        let mut logits = [0.0f32; LABEL_TOP_K];
+        for (offset, logit) in logits.iter_mut().enumerate() {
+            let raw = u16::from_le_bytes(
+                self.data[base + 12 + offset * 2..base + 14 + offset * 2]
+                    .try_into()
+                    .ok()?,
+            );
+            *logit = half_to_f32(raw);
+        }
+        self.index += LABEL_RECORD_BYTES;
+        Some(TeacherLabel { slots, logits })
+    }
+}
+
+fn half_to_f32(raw: u16) -> f32 {
+    let sign = u32::from(raw & 0x8000) << 16;
+    let exponent = (raw >> 10) & 0x1f;
+    let mantissa = u32::from(raw & 0x03ff);
+    if exponent == 0 {
+        if mantissa == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut value = mantissa;
+        let mut shift = 0u32;
+        while value & 0x0400 == 0 {
+            value <<= 1;
+            shift += 1;
+        }
+        let exponent = 127u32.saturating_sub(15 + shift);
+        return f32::from_bits(sign | (exponent << 23) | ((value & 0x03ff) << 13));
+    }
+    if exponent == 0x1f {
+        return f32::from_bits(sign | 0x7f80_0000 | (mantissa << 13));
+    }
+    let exponent = exponent + (127 - 15);
+    f32::from_bits(sign | (exponent << 23) | (mantissa << 13))
+}
+
+#[derive(Default)]
+pub struct Batch {
+    pub planes: Vec<f32>,
+    pub scalars: Vec<f32>,
+    pub masks: Vec<f32>,
+    pub actions: Vec<u32>,
+    pub teacher: Vec<Option<TeacherLabel>>,
+    pub count: usize,
+}
+
+impl Batch {
+    fn clear(&mut self) {
+        self.planes.clear();
+        self.scalars.clear();
+        self.masks.clear();
+        self.actions.clear();
+        self.teacher.clear();
+        self.count = 0;
+    }
+}
+
+pub struct PromotedSample {
+    pub planes: Vec<f32>,
+    pub scalars: Vec<f32>,
+    pub mask: [f32; OUR_SLOTS],
+    pub action: usize,
+    pub ordinal: u32,
+}
+
+pub struct SampleStream {
+    reader: Option<ParquetRecordBatchReader>,
+    games: Vec<Vec<Event>>,
+    game_index: usize,
+    event_index: usize,
+    seats: [PlayerState; SEATS],
+    labels: Option<LabelCursor>,
+    ordinal: u32,
+    next_ordinal: u32,
+}
+
+impl SampleStream {
+    pub fn open(shard: &Path, labels: Option<PathBuf>) -> Result<Self> {
+        let labels = match labels {
+            Some(path) => Some(LabelCursor::open(&path)?),
+            None => None,
+        };
+        let mut stream = Self {
+            reader: None,
+            games: Vec::new(),
+            game_index: 0,
+            event_index: 0,
+            seats: fresh_seats(),
+            labels,
+            ordinal: 0,
+            next_ordinal: 0,
+        };
+        stream.open_shard(shard)?;
+        Ok(stream)
+    }
+
+    pub fn ordinal(&self) -> u32 {
+        self.ordinal
+    }
+
+    pub fn records(&self) -> Option<usize> {
+        self.labels.as_ref().map(|labels| labels.records())
+    }
+
+    fn open_shard(&mut self, shard: &Path) -> Result<()> {
+        let file = File::open(shard).with_context(|| format!("open {}", shard.display()))?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file).context("parquet footer")?;
+        let rows = builder.metadata().row_group(0).num_rows().clamp(1, 32) as usize;
+        self.reader = Some(
+            builder
+                .with_batch_size(rows)
+                .build()
+                .context("record batch reader")?,
+        );
+        Ok(())
+    }
+
+    pub fn rewind(&mut self, shard: &Path) -> Result<()> {
+        self.games.clear();
+        self.game_index = 0;
+        self.event_index = 0;
+        self.seats = fresh_seats();
+        self.ordinal = 0;
+        self.next_ordinal = 0;
+        if let Some(labels) = self.labels.as_mut() {
+            labels.rewind();
+        }
+        self.open_shard(shard)
+    }
+
+    fn load_games(&mut self) -> Result<bool> {
+        let Some(reader) = self.reader.as_mut() else {
+            return Ok(false);
+        };
+        let mut games = Vec::new();
+        while games.is_empty() {
+            let next = match reader.next() {
+                Some(item) => item.context("read batch")?,
+                None => return Ok(false),
+            };
+            let kyoku_index = next
+                .schema()
+                .index_of("kyoku_first")
+                .context("missing kyoku_first")?;
+            let events_index = next.schema().index_of("events").context("missing events")?;
+            let kyoku = next.column(kyoku_index).as_ref();
+            let events = next.column(events_index).as_ref();
+            let kyoku_array = kyoku
+                .as_any()
+                .downcast_ref::<arrow_array::Int8Array>()
+                .ok_or_else(|| anyhow!("kyoku_first is not int8"))?;
+            for row in 0..next.num_rows() {
+                if kyoku_array.value(row) != HANCHAN_KYOKU_FIRST {
+                    continue;
+                }
+                let payload = string_at(events, row)?;
+                let mut parsed = Vec::new();
+                let mut bad = false;
+                for line in payload.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<Event>(trimmed) {
+                        Ok(event) => parsed.push(event),
+                        Err(_) => {
+                            bad = true;
+                            break;
+                        }
+                    }
+                }
+                if bad {
+                    continue;
+                }
+                games.push(parsed);
+            }
+        }
+        self.games = games;
+        self.game_index = 0;
+        self.event_index = 0;
+        Ok(true)
+    }
+
+    fn promote(&mut self, actor: u8, event: &Event) -> Result<Option<PromotedSample>> {
+        let (planes, scalars, mask) = self.seats[usize::from(actor)].encode_obs_compact(false);
+        let merged = merge_mask(mask.as_slice().unwrap_or(&[]));
+        if !merged.iter().any(|value| *value > 0.0) {
+            return Ok(None);
+        }
+        let Some(action) = event_slot(event) else {
+            return Ok(None);
+        };
+        if merged[action] <= 0.0 {
+            return Ok(None);
+        }
+        Ok(Some(PromotedSample {
+            planes: planes
+                .as_slice()
+                .ok_or_else(|| anyhow!("plane array is not contiguous"))?
+                .to_vec(),
+            scalars: scalars
+                .as_slice()
+                .ok_or_else(|| anyhow!("scalar array is not contiguous"))?
+                .to_vec(),
+            mask: merged,
+            action,
+            ordinal: self.next_ordinal,
+        }))
+    }
+
+    fn advance(&mut self) -> Result<Option<(PromotedSample, Option<TeacherLabel>)>> {
+        loop {
+            if self.game_index >= self.games.len() && !self.load_games()? {
+                return Ok(None);
+            }
+            if self.game_index >= self.games.len() {
+                return Ok(None);
+            }
+            let game = &self.games[self.game_index];
+            if self.event_index >= game.len() {
+                self.game_index += 1;
+                self.event_index = 0;
+                self.seats = fresh_seats();
+                continue;
+            }
+            let event = game[self.event_index].clone();
+            self.event_index += 1;
+            let promoted = match event.actor() {
+                Some(actor) => self.promote(actor, &event)?,
+                None => None,
+            };
+            for seat in self.seats.iter_mut() {
+                seat.update_with_keep_cans(&event, true)?;
+            }
+            if let Some(sample) = promoted {
+                let teacher = self.take_teacher(sample.ordinal)?;
+                self.next_ordinal = self.next_ordinal.wrapping_add(1);
+                self.ordinal = self.next_ordinal;
+                return Ok(Some((sample, teacher)));
+            }
+        }
+    }
+
+    fn take_teacher(&mut self, expected: u32) -> Result<Option<TeacherLabel>> {
+        let Some(labels) = self.labels.as_mut() else {
+            return Ok(None);
+        };
+        match labels.peek_ordinal() {
+            Some(ordinal) if ordinal == expected => Ok(labels.take()),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn fill(
+        &mut self,
+        batch: &mut Batch,
+        max_states: usize,
+        store_teacher: bool,
+    ) -> Result<bool> {
+        batch.clear();
+        while batch.count < max_states {
+            let Some((sample, teacher)) = self.advance()? else {
+                return Ok(batch.count > 0);
+            };
+            batch.planes.extend_from_slice(&sample.planes);
+            batch.scalars.extend_from_slice(&sample.scalars);
+            batch.masks.extend_from_slice(&sample.mask);
+            batch.actions.push(sample.action as u32);
+            batch.teacher.push(if store_teacher { teacher } else { None });
+            batch.count += 1;
+        }
+        Ok(true)
+    }
+
+    pub fn skip_to_ordinal(&mut self, target: u32) -> Result<()> {
+        let mut scratch = Batch::default();
+        while self.next_ordinal < target {
+            let remaining = (target - self.next_ordinal) as usize;
+            if !self.fill(&mut scratch, remaining.min(4096), false)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn fresh_seats() -> [PlayerState; SEATS] {
+    [
+        PlayerState::new(0),
+        PlayerState::new(1),
+        PlayerState::new(2),
+        PlayerState::new(3),
+    ]
+}
+
+fn string_at(array: &dyn Array, row: usize) -> Result<&str> {
+    if let Some(values) = array.as_any().downcast_ref::<arrow_array::StringArray>() {
+        return Ok(values.value(row));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<arrow_array::LargeStringArray>() {
+        return Ok(values.value(row));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<arrow_array::StringViewArray>() {
+        return Ok(values.value(row));
+    }
+    Err(anyhow!("events column is not a string array"))
+}
+
+pub struct AdamW {
+    beta1: f64,
+    beta2: f64,
+    eps: f64,
+    weight_decay: f64,
+    step_count: u32,
+    moments: HashMap<String, (Tensor, Tensor)>,
+}
+
+impl AdamW {
+    fn new(beta1: f64, beta2: f64, eps: f64, weight_decay: f64) -> Self {
+        Self {
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            step_count: 0,
+            moments: HashMap::new(),
+        }
+    }
+
+    fn update(
+        &mut self,
+        vars: &[Var],
+        grads: &candle_core::backprop::GradStore,
+        lr: f64,
+    ) -> Result<()> {
+        self.step_count += 1;
+        let bias1 = 1.0 - self.beta1.powi(self.step_count as i32);
+        let bias2 = 1.0 - self.beta2.powi(self.step_count as i32);
+        for (index, var) in vars.iter().enumerate() {
+            let Some(grad) = grads.get(var.as_tensor()) else {
+                continue;
+            };
+            let key = format!("p{index}");
+            let (moment, velocity) = match self.moments.get(&key) {
+                Some((moment, velocity)) => (
+                    ((moment * self.beta1)? + (grad * (1.0 - self.beta1))?)?,
+                    ((velocity * self.beta2)? + (grad.sqr()? * (1.0 - self.beta2))?)?,
+                ),
+                None => (
+                    (grad * (1.0 - self.beta1))?,
+                    (grad.sqr()? * (1.0 - self.beta2))?,
+                ),
+            };
+            let corrected_moment = (moment / bias1)?;
+            let corrected_velocity = (velocity / bias2)?;
+            let denominator = (corrected_velocity.sqrt()? + self.eps)?;
+            let adaptive = (corrected_moment / denominator)?;
+            let weight = var.as_tensor();
+            let decayed = (weight * (1.0 - lr * self.weight_decay))?;
+            let next = (decayed - (adaptive * lr)?)?;
+            var.set(&next)?;
+            self.moments.insert(key, (moment, velocity));
+        }
+        Ok(())
+    }
+}
+
+pub struct Schedule {
+    warmup: u32,
+    stable_end: u32,
+    total: u32,
+    peak: f64,
+    minimum_ratio: f64,
+}
+
+impl Schedule {
+    fn new(total: u32, peak: f64) -> Self {
+        Self {
+            warmup: (f64::from(total) * 0.03).max(1.0) as u32,
+            stable_end: (f64::from(total) * 0.80) as u32,
+            total,
+            peak,
+            minimum_ratio: 0.05,
+        }
+    }
+
+    fn lr(&self, step: u32) -> f64 {
+        if step < self.warmup {
+            self.peak * (f64::from(step) + 1.0) / f64::from(self.warmup)
+        } else if step <= self.stable_end {
+            self.peak
+        } else {
+            let span = f64::from(self.total.saturating_sub(self.stable_end).max(1));
+            let progress = (f64::from(step - self.stable_end) / span).min(1.0);
+            self.peak * (1.0 - progress * (1.0 - self.minimum_ratio))
+        }
+    }
+}
+
+pub struct TrainOptions {
+    pub shard: PathBuf,
+    pub labels: Option<PathBuf>,
+    pub out_dir: PathBuf,
+    pub batch: usize,
+    pub steps: usize,
+    pub learning_rate: f64,
+    pub distill_weight: f64,
+    pub temperature: f64,
+    pub resume: Option<PathBuf>,
+}
+
+pub struct TrainReport {
+    pub steps: usize,
+    pub states: u64,
+    pub final_loss: f64,
+    pub mean_loss: f64,
+    pub learning_rate: f64,
+    pub wall_seconds: f64,
+    pub states_per_second: f64,
+    pub param_count: usize,
+    pub checkpoint: String,
+    pub first_loss: f64,
+    pub reached_end: bool,
+    pub ordinal: u32,
+    pub label_records: usize,
+}
+
+impl TrainReport {
+    pub fn to_json(&self) -> String {
+        format!(
+            concat!(
+                "{{\n",
+                "  \"steps\": {},\n",
+                "  \"states\": {},\n",
+                "  \"first_loss\": {:.4},\n",
+                "  \"final_loss\": {:.4},\n",
+                "  \"mean_loss\": {:.4},\n",
+                "  \"learning_rate\": {:.6},\n",
+                "  \"wall_seconds\": {:.3},\n",
+                "  \"states_per_second\": {:.2},\n",
+                "  \"param_count\": {},\n",
+                "  \"ordinal\": {},\n",
+                "  \"label_records\": {},\n",
+                "  \"checkpoint\": \"{}\",\n",
+                "  \"reached_end\": {}\n",
+                "}}"
+            ),
+            self.steps,
+            self.states,
+            self.first_loss,
+            self.final_loss,
+            self.mean_loss,
+            self.learning_rate,
+            self.wall_seconds,
+            self.states_per_second,
+            self.param_count,
+            self.ordinal,
+            self.label_records,
+            self.checkpoint,
+            self.reached_end
+        )
+    }
+}
+
+fn masked_cross_entropy(logits: &Tensor, mask: &Tensor, actions: &Tensor) -> Result<Tensor> {
+    let penalty = mask.affine(-1.0, 1.0)?.affine(-1e9, 0.0)?;
+    let masked = logits.broadcast_add(&penalty)?;
+    let log_probs = log_softmax(&masked, D::Minus1)?;
+    let batch = log_probs.dim(0)?;
+    let slots = log_probs.dim(1)?;
+    let arange = Tensor::arange(0u32, slots as u32, logits.device())?.reshape((1, slots))?;
+    let target = actions.reshape((batch, 1))?.broadcast_eq(&arange)?;
+    let one_hot = target.to_dtype(DType::F32)?;
+    let picked = (log_probs * one_hot)?.sum_all()?;
+    Ok(picked.affine(-1.0 / batch as f64, 0.0)?)
+}
+
+fn distillation_loss(
+    logits: &Tensor,
+    mask: &Tensor,
+    teacher: &Tensor,
+    teacher_mask: &Tensor,
+    temperature: f64,
+) -> Result<Tensor> {
+    let penalty = mask.affine(-1.0, 1.0)?.affine(-1e9, 0.0)?;
+    let student_log_probs = log_softmax(
+        &(logits.broadcast_add(&penalty)? / temperature)?,
+        D::Minus1,
+    )?;
+    let teacher_penalty = teacher_mask.affine(-1.0, 1.0)?.affine(-1e9, 0.0)?;
+    let teacher_log_probs = log_softmax(
+        &(teacher.broadcast_add(&teacher_penalty)? / temperature)?,
+        D::Minus1,
+    )?;
+    let teacher_probs = teacher_log_probs.exp()?;
+    let product = (teacher_probs * student_log_probs)?;
+    let batch = logits.dim(0)?;
+    Ok(product.sum_all()?.affine(-1.0 / batch as f64, 0.0)?)
+}
+
+pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
+    let device = Device::Cpu;
+    let shape: ModelShape = shape_s_2m(PLANES, SCALARS);
+    let model = ConvFormer::new(shape, &device)?;
+    let vars: Vec<Var> = model.all_vars().into_iter().cloned().collect();
+    let mut optimizer = AdamW::new(0.9, 0.95, 1e-8, 0.01);
+    let mut start_step = 0usize;
+    let mut stream = SampleStream::open(&options.shard, options.labels.clone())?;
+    let label_records = stream.records().unwrap_or(0);
+
+    if let Some(resume) = &options.resume {
+        let (weights, meta) = load_checkpoint(resume, &device)?;
+        for (index, var) in vars.iter().enumerate() {
+            let name = format!("w{index}");
+            let tensor = weights
+                .get(&name)
+                .ok_or_else(|| anyhow!("checkpoint is missing {name}"))?;
+            var.set(tensor)?;
+        }
+        start_step = meta.step;
+        stream.skip_to_ordinal(meta.ordinal)?;
+    }
+
+    std::fs::create_dir_all(&options.out_dir)
+        .with_context(|| format!("create {}", options.out_dir.display()))?;
+    let total_steps = (start_step + options.steps) as u32;
+    let schedule = Schedule::new(total_steps, options.learning_rate);
+    let mut batch = Batch::default();
+    let mut report = TrainReport {
+        steps: 0,
+        states: 0,
+        final_loss: 0.0,
+        mean_loss: 0.0,
+        learning_rate: options.learning_rate,
+        wall_seconds: 0.0,
+        states_per_second: 0.0,
+        param_count: model.param_count_value(),
+        checkpoint: String::new(),
+        first_loss: 0.0,
+        reached_end: false,
+        ordinal: 0,
+        label_records,
+    };
+    let started = Instant::now();
+    let mut loss_sum = 0.0f64;
+    let mut loss_tail = 0.0f64;
+    let mut checkpoint_path = String::new();
+    let use_teacher = options.distill_weight > 0.0 && options.labels.is_some();
+
+    for step_index in 0..options.steps {
+        let global_step = (start_step + step_index) as u32;
+        let filled = stream.fill(&mut batch, options.batch, use_teacher)?;
+        if !filled {
+            report.reached_end = true;
+            break;
+        }
+        let count = batch.count;
+        if count < 2 {
+            report.reached_end = true;
+            break;
+        }
+        let planes = Tensor::from_vec(batch.planes.clone(), (count, TILES, PLANES), &device)?;
+        let scalars = Tensor::from_vec(batch.scalars.clone(), (count, SCALARS), &device)?;
+        let masks = Tensor::from_vec(batch.masks.clone(), (count, OUR_SLOTS), &device)?;
+        let actions = Tensor::from_vec(batch.actions.clone(), count, &device)?;
+        let logits = model.forward(&planes, &scalars, &device)?;
+        let ce = masked_cross_entropy(&logits, &masks, &actions)?;
+        let loss = if use_teacher {
+            build_distillation_loss(&logits, &masks, &batch, count, options, &device, &ce)?
+        } else {
+            ce
+        };
+
+        let lr = schedule.lr(global_step);
+        let gradient_store = loss.backward()?;
+        optimizer.update(&vars, &gradient_store, lr)?;
+        drop(gradient_store);
+
+        let value = loss.to_scalar::<f32>()? as f64;
+        if step_index == 0 {
+            report.first_loss = value;
+        }
+        loss_sum += value;
+        loss_tail = value;
+        report.steps += 1;
+        report.states += count as u64;
+        report.learning_rate = lr;
+        report.ordinal = stream.ordinal();
+
+        if step_index % 50 == 49 {
+            let path = options.out_dir.join("ckpt.safetensors");
+            save_checkpoint(&path, &vars, start_step + step_index + 1, stream.ordinal())?;
+            checkpoint_path = path.display().to_string();
+        }
+    }
+
+    let path = options.out_dir.join("ckpt.safetensors");
+    save_checkpoint(&path, &vars, start_step + report.steps, stream.ordinal())?;
+    checkpoint_path = path.display().to_string();
+
+    report.checkpoint = checkpoint_path;
+    report.wall_seconds = started.elapsed().as_secs_f64();
+    report.states_per_second = report.states as f64 / report.wall_seconds.max(1e-9);
+    report.mean_loss = if report.steps == 0 {
+        0.0
+    } else {
+        loss_sum / report.steps as f64
+    };
+    report.final_loss = loss_tail;
+    Ok(report)
+}
+
+fn build_distillation_loss(
+    logits: &Tensor,
+    masks: &Tensor,
+    batch: &Batch,
+    count: usize,
+    options: &TrainOptions,
+    device: &Device,
+    ce: &Tensor,
+) -> Result<Tensor> {
+    let mut teacher_values = vec![0.0f32; count * OUR_SLOTS];
+    let mut teacher_mask = vec![0.0f32; count * OUR_SLOTS];
+    for (row, record) in batch.teacher.iter().enumerate() {
+        let Some(record) = record else {
+            continue;
+        };
+        for index in 0..LABEL_TOP_K {
+            if record.slots[index] == u8::MAX {
+                continue;
+            }
+            let Some(slot) = map_slot(record.slots[index] as usize) else {
+                continue;
+            };
+            if !record.logits[index].is_finite() {
+                continue;
+            }
+            teacher_values[row * OUR_SLOTS + slot] = record.logits[index];
+            teacher_mask[row * OUR_SLOTS + slot] = 1.0;
+        }
+    }
+    if teacher_mask.iter().all(|value| *value == 0.0) {
+        return Ok(ce.clone());
+    }
+    let teacher = Tensor::from_vec(teacher_values, (count, OUR_SLOTS), device)?;
+    let teacher_mask = Tensor::from_vec(teacher_mask, (count, OUR_SLOTS), device)?;
+    let kl = distillation_loss(logits, masks, &teacher, &teacher_mask, options.temperature)?;
+    let weight = options.distill_weight;
+    Ok((ce.affine(1.0 - weight, 0.0)?
+        + kl.affine(weight * options.temperature * options.temperature, 0.0)?)?)
+}
+
+struct CheckpointMeta {
+    step: usize,
+    ordinal: u32,
+}
+
+fn save_checkpoint(path: &Path, vars: &[Var], step: usize, ordinal: u32) -> Result<()> {
+    let mut tensors: HashMap<String, Tensor> = HashMap::with_capacity(vars.len() + 8);
+    for (index, var) in vars.iter().enumerate() {
+        tensors.insert(format!("w{index}"), var.as_tensor().clone());
+    }
+    tensors.insert(
+        "step".to_string(),
+        Tensor::from_vec(vec![step as f32], 1, &Device::Cpu)?,
+    );
+    tensors.insert(
+        "ordinal".to_string(),
+        Tensor::from_vec(vec![ordinal as f32], 1, &Device::Cpu)?,
+    );
+    let tmp = path.with_extension("tmp");
+    candle_core::safetensors::save(&tensors, &tmp)?;
+    std::fs::rename(&tmp, path)?;
+
+    let sidecar = serde_json::json!({
+        "magic": CKPT_MAGIC,
+        "step": step,
+        "ordinal": ordinal,
+        "written_unix": SystemTime::now().duration_since(UNIX_EPOCH).map(|v| v.as_secs()).unwrap_or(0),
+        "model": "S-2M",
+        "planes": PLANES,
+        "scalars": SCALARS,
+        "slots": OUR_SLOTS,
+        "weights": vars.len()
+    });
+    let side_path = path.with_extension("json");
+    let mut writer = BufWriter::new(File::create(&side_path)?);
+    writer.write_all(serde_json::to_string_pretty(&sidecar)?.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn load_checkpoint(
+    path: &Path,
+    device: &Device,
+) -> Result<(HashMap<String, Tensor>, CheckpointMeta)> {
+    let tensors = candle_core::safetensors::load(path, device)
+        .with_context(|| format!("load {}", path.display()))?;
+    let step = tensors
+        .get("step")
+        .ok_or_else(|| anyhow!("checkpoint has no step tensor"))?
+        .to_vec1::<f32>()?[0] as usize;
+    let ordinal = tensors
+        .get("ordinal")
+        .ok_or_else(|| anyhow!("checkpoint has no ordinal tensor"))?
+        .to_vec1::<f32>()?[0] as u32;
+    Ok((tensors, CheckpointMeta { step, ordinal }))
+}
