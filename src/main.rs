@@ -199,6 +199,19 @@ fn run() -> Result<(), String> {
             println!("{}", report.to_json());
             Ok(())
         }
+        "tenhou-count" => {
+            let shard = args.next().ok_or_else(usage_count)?;
+            let stride = args.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1000);
+            let max_hanchan = args.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let report = tenhou::count_trainable(
+                std::path::Path::new(&shard),
+                stride,
+                max_hanchan,
+            )
+            .map_err(|e| format!("count failed: {:#}", e))?;
+            println!("{}", report);
+            Ok(())
+        }
         "tenhou-scan" => {
             let input = args
                 .next()
@@ -357,6 +370,10 @@ fn run() -> Result<(), String> {
 
 fn usage_label() -> String {
     "usage: mortal-label <shard.parquet> <out.bin> <weights.safetensors> [chunk] [max_states] [max_hanchan] [threads] [start_hanchan] [ordinal_base]".to_string()
+}
+
+fn usage_count() -> String {
+    "usage: tenhou-count <shard.parquet> [stride] [max_hanchan]".to_string()
 }
 
 fn usage_arena_student() -> String {

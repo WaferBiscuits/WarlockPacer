@@ -299,3 +299,107 @@ pub fn scan_shard(path: &Path, options: &ScanOptions) -> Result<ShardReport> {
     report.replay_seconds = replay_nanos as f64 / 1e9;
     Ok(report)
 }
+
+pub fn count_trainable(shard: &Path, stride: u64, max_hanchan: u64) -> Result<String> {
+    let file = File::open(shard).with_context(|| format!("open {}", shard.display()))?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file).context("parquet footer")?;
+    let rows = builder.metadata().row_group(0).num_rows().clamp(1, 32) as usize;
+    let reader = builder
+        .with_batch_size(rows)
+        .build()
+        .context("record batch reader")?;
+
+    let mut seats: [riichi::state::PlayerState; 4] = [
+        riichi::state::PlayerState::new(0),
+        riichi::state::PlayerState::new(1),
+        riichi::state::PlayerState::new(2),
+        riichi::state::PlayerState::new(3),
+    ];
+    let mut ordinal = 0u64;
+    let mut hanchan = 0u64;
+    let mut marks: Vec<(u64, u64)> = Vec::new();
+    let mut failures = 0u64;
+
+    for batch in reader {
+        let batch = batch.context("read batch")?;
+        let kyoku = column_by_name(&batch, "kyoku_first")?;
+        let events_column = column_by_name(&batch, "events")?;
+        for row in 0..batch.num_rows() {
+            if int8_value(kyoku, row)? != HANCHAN_KYOKU_FIRST {
+                continue;
+            }
+            if max_hanchan != 0 && hanchan >= max_hanchan {
+                break;
+            }
+            let payload = string_value(events_column, row)?;
+            let events = match parse_events(payload) {
+                Ok(values) => values,
+                Err(_) => {
+                    failures += 1;
+                    continue;
+                }
+            };
+            let mut ok = true;
+            for event in events.iter() {
+                if let Some(actor) = event.actor() {
+                    let mask = seats[usize::from(actor)].encode_obs_compact(false).2;
+                    let merged = crate::train::merge_mask(mask.as_slice().unwrap_or(&[]));
+                    if merged.iter().any(|value| *value > 0.0) {
+                        if let Some(slot) = crate::train::event_slot(event) {
+                            if merged[slot] > 0.0 {
+                                ordinal += 1;
+                            }
+                        }
+                    }
+                }
+                for seat in seats.iter_mut() {
+                    if seat.update_with_keep_cans(event, true).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
+                failures += 1;
+                seats = [
+                    riichi::state::PlayerState::new(0),
+                    riichi::state::PlayerState::new(1),
+                    riichi::state::PlayerState::new(2),
+                    riichi::state::PlayerState::new(3),
+                ];
+                continue;
+            }
+            hanchan += 1;
+            seats = [
+                riichi::state::PlayerState::new(0),
+                riichi::state::PlayerState::new(1),
+                riichi::state::PlayerState::new(2),
+                riichi::state::PlayerState::new(3),
+            ];
+            if stride != 0 && hanchan % stride == 0 {
+                marks.push((hanchan, ordinal));
+            }
+        }
+        if max_hanchan != 0 && hanchan >= max_hanchan {
+            break;
+        }
+    }
+
+    let points = marks
+        .iter()
+        .map(|(h, o)| format!("    {{\"hanchan_start\": {h}, \"ordinal_base\": {o}}}"))
+        .collect::<Vec<_>>()
+        .join(",\n");
+    Ok(format!(
+        "{{\n  \"shard\": \"{}\",\n  \"stride\": {},\n  \"hanchan\": {},\n  \"trainable_states\": {},\n  \"failures\": {},\n  \"checkpoints\": [\n{}\n  ]\n}}",
+        shard.display(),
+        stride,
+        hanchan,
+        ordinal,
+        failures,
+        points
+    ))
+}
