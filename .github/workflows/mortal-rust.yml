@@ -72,6 +72,16 @@ jobs:
           set -euo pipefail
           RAYON_NUM_THREADS=4 ./target/x86_64-unknown-linux-gnu/release/jong4c mortal-check \
             out/states.bin "$RUNNER_TEMP/mortal_582500.safetensors" out 60 > out/candle_check_4t.json
+      - name: Fast backend single thread
+        run: |
+          set -euo pipefail
+          RAYON_NUM_THREADS=1 ./target/x86_64-unknown-linux-gnu/release/jong4c mortal-check \
+            out/states.bin "$RUNNER_TEMP/mortal_582500.safetensors" out fast 60 > out/fast_check_1t.json
+      - name: Fast backend four threads
+        run: |
+          set -euo pipefail
+          RAYON_NUM_THREADS=4 ./target/x86_64-unknown-linux-gnu/release/jong4c mortal-check \
+            out/states.bin "$RUNNER_TEMP/mortal_582500.safetensors" out fast 60 > out/fast_check_4t.json
       - name: Summary
         if: always()
         run: |
@@ -80,7 +90,7 @@ jobs:
             echo '```'
             cat out/uname.txt out/lscpu.txt 2>/dev/null | head -n 20
             echo '```'
-            for file in out/torch_report.json out/candle_check_1t.json out/candle_check_4t.json; do
+            for file in out/torch_report.json out/candle_check_1t.json out/candle_check_4t.json out/fast_check_1t.json out/fast_check_4t.json; do
               if [ -f "$file" ]; then
                 echo "#### $file"
                 echo '```json'

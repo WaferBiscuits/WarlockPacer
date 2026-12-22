@@ -4,6 +4,7 @@ mod ckpt;
 mod cpu_probe;
 mod hf_fetch;
 mod riichi_bench;
+mod mortal_fast;
 mod mortal_net;
 mod sha256;
 mod train_bench;
@@ -181,6 +182,7 @@ fn run() -> Result<(), String> {
                 .next()
                 .ok_or_else(|| "usage: mortal-check <states.bin> <weights.safetensors> [reference_dir] [latency_samples]".to_string())?;
             let reference = args.next();
+            let backend = args.next().unwrap_or_else(|| "candle".to_string());
             let latency_samples = args
                 .next()
                 .and_then(|s| s.parse::<usize>().ok())
@@ -188,13 +190,22 @@ fn run() -> Result<(), String> {
             let states = mortal_net::StateSet::read(std::path::Path::new(&states_path))
                 .map_err(|e| format!("read states failed: {:#}", e))?;
             let reference_path = reference.as_ref().map(|value| std::path::PathBuf::from(value));
-            let report = mortal_net::run_check(
-                &states,
-                std::path::Path::new(&weights_path),
-                reference_path.as_deref(),
-                latency_samples,
-            )
-            .map_err(|e| format!("mortal check failed: {:#}", e))?;
+            let report = match backend.as_str() {
+                "fast" => mortal_net::run_check_fast(
+                    &states,
+                    std::path::Path::new(&weights_path),
+                    reference_path.as_deref(),
+                    latency_samples,
+                )
+                .map_err(|e| format!("fast check failed: {:#}", e))?,
+                _ => mortal_net::run_check(
+                    &states,
+                    std::path::Path::new(&weights_path),
+                    reference_path.as_deref(),
+                    latency_samples,
+                )
+                .map_err(|e| format!("mortal check failed: {:#}", e))?,
+            };
             println!("{}", mortal_net::check_report_to_json(&report));
             Ok(())
         }

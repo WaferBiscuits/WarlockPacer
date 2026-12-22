@@ -471,6 +471,92 @@ fn max_abs_diff(left: &[f32], right: &[f32]) -> f64 {
     worst
 }
 
+fn compare_q_values(q_values: &[f32], states: &StateSet, dir: &Path) -> Result<(f64, f64)> {
+    let reference = load_flat_reference(&dir.join("torch_q.f32"), states.count * MORTAL_SLOTS)?;
+    let mut legal_max = 0.0f64;
+    let mut agreed = 0usize;
+    for index in 0..states.count {
+        let base = index * MORTAL_SLOTS;
+        let ours = &q_values[base..base + MORTAL_SLOTS];
+        for slot in 0..MORTAL_SLOTS {
+            if states.masks[base + slot] <= 0.0 {
+                continue;
+            }
+            let diff = (f64::from(reference[base + slot]) - f64::from(ours[slot])).abs();
+            if diff.is_finite() && diff > legal_max {
+                legal_max = diff;
+            }
+        }
+        if argmax_legal(&reference, index, &states.masks) == argmax_legal_ours(ours, index, &states.masks)
+        {
+            agreed += 1;
+        }
+    }
+    Ok((legal_max, agreed as f64 / states.count.max(1) as f64))
+}
+
+pub fn run_check_fast(
+    states: &StateSet,
+    weights: &Path,
+    reference_dir: Option<&Path>,
+    latency_samples: usize,
+) -> Result<CheckReport> {
+    let net = crate::mortal_fast::MortalFast::load(weights)?;
+    let started = Instant::now();
+    let q = net.q_values(&states.planes, &states.masks, states.count)?;
+    let elapsed = started.elapsed().as_secs_f64();
+
+    let mut legal_slot_max = 0.0f64;
+    let mut agreement = 0.0f64;
+    let mut reference_present = false;
+    if let Some(dir) = reference_dir {
+        let (legal, agree) = compare_q_values(&q, states, dir)?;
+        legal_slot_max = legal;
+        agreement = agree;
+        reference_present = true;
+    }
+
+    let single_planes = &states.planes[..MORTAL_PLANES * MORTAL_TILES];
+    let single_masks = &states.masks[..MORTAL_SLOTS];
+    let mut latencies = Vec::with_capacity(latency_samples);
+    for _ in 0..latency_samples.max(1) {
+        let started = Instant::now();
+        let _ = net.q_values(single_planes, single_masks, 1)?;
+        latencies.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    latencies.sort_by(|left, right| left.partial_cmp(right).unwrap());
+
+    let threads = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|value| value.get())
+                .unwrap_or(1)
+        });
+
+    Ok(CheckReport {
+        param_count: 0,
+        states: states.count,
+        threads,
+        reference_present,
+        legal_slot_max_abs_diff: legal_slot_max,
+        argmax_agreement: agreement,
+        stem_max_abs_diff: 0.0,
+        resunit1_max_abs_diff: 0.0,
+        mean1_max_abs_diff: 0.0,
+        peak1_max_abs_diff: 0.0,
+        gate1_max_abs_diff: 0.0,
+        ca1_max_abs_diff: 0.0,
+        block1_max_abs_diff: 0.0,
+        phi_max_abs_diff: 0.0,
+        batch1_p50_ms: percentile(&latencies, 0.5),
+        batch1_p95_ms: percentile(&latencies, 0.95),
+        throughput_states_per_second: states.count as f64 / elapsed.max(1e-9),
+        encode_ms_per_state: elapsed * 1000.0 / states.count.max(1) as f64,
+    })
+}
+
 fn argmax_legal(row: &[f32], index: usize, masks: &[f32]) -> usize {
     let mut best: Option<usize> = None;
     for slot in 0..MORTAL_SLOTS {
@@ -508,16 +594,6 @@ fn argmax_legal_ours(row: &[f32], index: usize, masks: &[f32]) -> usize {
     best.unwrap_or(0)
 }
 
-fn argmax_of(row: &[f32]) -> usize {
-    let mut best = 0usize;
-    for (index, value) in row.iter().enumerate() {
-        if value > &row[best] {
-            best = index;
-        }
-    }
-    best
-}
-
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -537,7 +613,7 @@ pub fn run_check(
     let obs = states.obs_tensor(&dev)?;
     let mask = states.mask_tensor(&dev)?;
     let q = net.q_values(&obs, &mask)?;
-    let q_rows = q.to_vec2::<f32>()?;
+    let q_values = q.flatten_all()?.to_vec1::<f32>()?;
 
     let mut legal_slot_max = 0.0f64;
     let mut agreement = 0.0f64;
@@ -552,28 +628,9 @@ pub fn run_check(
     let mut phi_diff = 0.0f64;
 
     if let Some(dir) = reference_dir {
-        let q_path = dir.join("torch_q.f32");
-        let reference_rows = load_flat_reference(&q_path, states.count * MORTAL_SLOTS)?;
-        let mut agreed = 0usize;
-        for index in 0..states.count {
-            let ours = &q_rows[index];
-            for slot in 0..MORTAL_SLOTS {
-                if states.masks[index * MORTAL_SLOTS + slot] <= 0.0 {
-                    continue;
-                }
-                let row_offset = index * MORTAL_SLOTS + slot;
-                let diff = (f64::from(reference_rows[row_offset]) - f64::from(ours[slot])).abs();
-                if diff.is_finite() && diff > legal_slot_max {
-                    legal_slot_max = diff;
-                }
-            }
-            if argmax_legal(&reference_rows, index, &states.masks)
-                == argmax_legal_ours(ours, index, &states.masks)
-            {
-                agreed += 1;
-            }
-        }
-        agreement = agreed as f64 / states.count.max(1) as f64;
+        let (legal, agree) = compare_q_values(&q_values, states, dir)?;
+        legal_slot_max = legal;
+        agreement = agree;
 
         let (stem_out, first_block, phi) = net.encode_stages(&obs)?;
         let stem_values = stem_out.flatten_all()?.to_vec1::<f32>()?;

@@ -9,6 +9,7 @@ anyhow = "1"
 ndarray = "0.16"
 candle-core = "0.9"
 candle-nn = "0.9"
+rayon = "1"
 libriichi = { path = "third_party/Mortal/libriichi", default-features = false }
 
 [profile.release]
