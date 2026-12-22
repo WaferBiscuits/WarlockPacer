@@ -114,18 +114,30 @@ fn mish(x: &Tensor) -> Result<Tensor> {
     Ok(x.mul(&softplus.tanh()?)?)
 }
 
+fn elementwise_max(left: &Tensor, right: &Tensor) -> Result<Tensor> {
+    let diff = left.broadcast_sub(right)?.abs()?;
+    let sum = left.broadcast_add(right)?;
+    Ok(sum.add(&diff)?.affine(0.5, 0.0)?)
+}
+
 fn amax_over_time(x: &Tensor) -> Result<Tensor> {
     let (batch, channels, length) = x.dims3()?;
     let mut acc = x.narrow(2, 0, 1)?.contiguous()?;
     for index in 1..length {
-        acc = acc.maximum(&x.narrow(2, index, 1)?)?;
+        acc = elementwise_max(&acc, &x.narrow(2, index, 1)?)?;
     }
     Ok(acc.reshape((batch, channels))?)
 }
 
-fn attention_gate(x: &Tensor, weights: &BlockWeights) -> Result<Tensor> {
+fn reduce_mean_over_time(x: &Tensor) -> Result<Tensor> {
     let (batch, channels, length) = x.dims3()?;
-    let mean = x.sum_keepdim(2)?.affine(1.0 / length as f64, 0.0)?.reshape((batch, channels))?;
+    Ok(x.sum_keepdim(2)?
+        .affine(1.0 / length as f64, 0.0)?
+        .reshape((batch, channels))?)
+}
+
+fn attention_gate(x: &Tensor, weights: &BlockWeights) -> Result<Tensor> {
+    let mean = reduce_mean_over_time(x)?;
     let peak = amax_over_time(x)?;
     let mean = mean
         .matmul(&weights.attention_w0)?
@@ -255,6 +267,20 @@ impl MortalNet {
     pub fn encode(&self, obs: &Tensor) -> Result<Tensor> {
         let (_, _, phi) = self.encode_stages(obs)?;
         Ok(phi)
+    }
+
+    pub fn block1_stats(&self, obs: &Tensor) -> Result<(Tensor, Tensor)> {
+        let hidden = conv1d(obs, &self.stem, None)?;
+        let block = self
+            .blocks
+            .first()
+            .ok_or_else(|| anyhow!("model has no blocks"))?;
+        let branch = block.norm_a.apply(&hidden)?;
+        let branch = mish(&branch)?;
+        let branch = conv1d(&branch, &block.conv_a, Some(&block.conv_a_bias))?;
+        let branch = mish(&branch)?;
+        let branch = conv1d(&branch, &block.conv_b, None)?;
+        Ok((reduce_mean_over_time(&branch)?, amax_over_time(&branch)?))
     }
 
     pub fn block1_stages(&self, obs: &Tensor) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
@@ -411,6 +437,8 @@ pub struct CheckReport {
     pub argmax_agreement: f64,
     pub stem_max_abs_diff: f64,
     pub resunit1_max_abs_diff: f64,
+    pub mean1_max_abs_diff: f64,
+    pub peak1_max_abs_diff: f64,
     pub gate1_max_abs_diff: f64,
     pub ca1_max_abs_diff: f64,
     pub block1_max_abs_diff: f64,
@@ -480,6 +508,8 @@ pub fn run_check(
     let mut reference_present = false;
     let mut stem_diff = 0.0f64;
     let mut resunit1_diff = 0.0f64;
+    let mut mean1_diff = 0.0f64;
+    let mut peak1_diff = 0.0f64;
     let mut gate1_diff = 0.0f64;
     let mut ca1_diff = 0.0f64;
     let mut block1_diff = 0.0f64;
@@ -520,6 +550,9 @@ pub fn run_check(
         let block_values = first_block.flatten_all()?.to_vec1::<f32>()?;
         let phi_values = phi.flatten_all()?.to_vec1::<f32>()?;
 
+        let (mean1, peak1) = net.block1_stats(&obs)?;
+        let mean1_values = mean1.flatten_all()?.to_vec1::<f32>()?;
+        let peak1_values = peak1.flatten_all()?.to_vec1::<f32>()?;
         let (branch, gate, gated, merged) = net.block1_stages(&obs)?;
         let branch_values = branch.flatten_all()?.to_vec1::<f32>()?;
         let gate_values = gate.flatten_all()?.to_vec1::<f32>()?;
@@ -535,6 +568,16 @@ pub fn run_check(
         if resunit_path.exists() {
             let reference_values = load_flat_reference(&resunit_path, states.count * MORTAL_CHANNELS * MORTAL_TILES)?;
             resunit1_diff = max_abs_diff(&branch_values, &reference_values);
+        }
+        let mean_path = dir.join("torch_mean1.f32");
+        if mean_path.exists() {
+            let reference_values = load_flat_reference(&mean_path, states.count * MORTAL_CHANNELS)?;
+            mean1_diff = max_abs_diff(&mean1_values, &reference_values);
+        }
+        let peak_path = dir.join("torch_max1.f32");
+        if peak_path.exists() {
+            let reference_values = load_flat_reference(&peak_path, states.count * MORTAL_CHANNELS)?;
+            peak1_diff = max_abs_diff(&peak1_values, &reference_values);
         }
         let gate_path = dir.join("torch_gate1.f32");
         if gate_path.exists() {
@@ -595,6 +638,8 @@ pub fn run_check(
         argmax_agreement: agreement,
         stem_max_abs_diff: stem_diff,
         resunit1_max_abs_diff: resunit1_diff,
+        mean1_max_abs_diff: mean1_diff,
+        peak1_max_abs_diff: peak1_diff,
         gate1_max_abs_diff: gate1_diff,
         ca1_max_abs_diff: ca1_diff,
         block1_max_abs_diff: block1_diff,
@@ -608,7 +653,7 @@ pub fn run_check(
 
 pub fn check_report_to_json(report: &CheckReport) -> String {
     format!(
-        "{{\n  \"param_count\": {},\n  \"states\": {},\n  \"threads\": {},\n  \"reference_present\": {},\n  \"legal_slot_max_abs_diff\": {:.6},\n  \"argmax_agreement\": {:.4},\n  \"stem_max_abs_diff\": {:.6},\n  \"resunit1_max_abs_diff\": {:.6},\n  \"gate1_max_abs_diff\": {:.6},\n  \"ca1_max_abs_diff\": {:.6},\n  \"block1_max_abs_diff\": {:.6},\n  \"phi_max_abs_diff\": {:.6},\n  \"batch1_p50_ms\": {:.3},\n  \"batch1_p95_ms\": {:.3},\n  \"throughput_states_per_second\": {:.2},\n  \"encode_ms_per_state\": {:.3}\n}}",
+        "{{\n  \"param_count\": {},\n  \"states\": {},\n  \"threads\": {},\n  \"reference_present\": {},\n  \"legal_slot_max_abs_diff\": {:.6},\n  \"argmax_agreement\": {:.4},\n  \"stem_max_abs_diff\": {:.6},\n  \"resunit1_max_abs_diff\": {:.6},\n  \"mean1_max_abs_diff\": {:.6},\n  \"peak1_max_abs_diff\": {:.6},\n  \"gate1_max_abs_diff\": {:.6},\n  \"ca1_max_abs_diff\": {:.6},\n  \"block1_max_abs_diff\": {:.6},\n  \"phi_max_abs_diff\": {:.6},\n  \"batch1_p50_ms\": {:.3},\n  \"batch1_p95_ms\": {:.3},\n  \"throughput_states_per_second\": {:.2},\n  \"encode_ms_per_state\": {:.3}\n}}",
         report.param_count,
         report.states,
         report.threads,
@@ -617,6 +662,8 @@ pub fn check_report_to_json(report: &CheckReport) -> String {
         report.argmax_agreement,
         report.stem_max_abs_diff,
         report.resunit1_max_abs_diff,
+        report.mean1_max_abs_diff,
+        report.peak1_max_abs_diff,
         report.gate1_max_abs_diff,
         report.ca1_max_abs_diff,
         report.block1_max_abs_diff,

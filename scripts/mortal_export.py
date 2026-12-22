@@ -114,9 +114,10 @@ def main():
         stem_out = brain.encoder.net[0](obs_tensor)
         first_block = brain.encoder.net[1]
         res_unit_out = first_block.res_unit(stem_out)
+        mean_stat = res_unit_out.mean(-1)
+        peak_stat = res_unit_out.amax(-1)
         gate = (
-            first_block.ca.shared_mlp(res_unit_out.mean(-1))
-            + first_block.ca.shared_mlp(res_unit_out.amax(-1))
+            first_block.ca.shared_mlp(mean_stat) + first_block.ca.shared_mlp(peak_stat)
         ).sigmoid()
         ca_out = gate.unsqueeze(-1) * res_unit_out
         block_out = ca_out + stem_out
@@ -129,6 +130,8 @@ def main():
     reference.tofile(reference_dir / "torch_q.f32")
     stem_out.to(torch.float32).contiguous().numpy().tofile(reference_dir / "torch_stem.f32")
     res_unit_out.to(torch.float32).contiguous().numpy().tofile(reference_dir / "torch_resunit1.f32")
+    mean_stat.to(torch.float32).contiguous().numpy().tofile(reference_dir / "torch_mean1.f32")
+    peak_stat.to(torch.float32).contiguous().numpy().tofile(reference_dir / "torch_max1.f32")
     gate.to(torch.float32).contiguous().numpy().tofile(reference_dir / "torch_gate1.f32")
     ca_out.to(torch.float32).contiguous().numpy().tofile(reference_dir / "torch_ca1.f32")
     block_out.to(torch.float32).contiguous().numpy().tofile(reference_dir / "torch_block1.f32")
