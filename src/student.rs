@@ -40,7 +40,7 @@ impl StudentBatchAgent {
             model,
             device: Device::Cpu,
             player_ids: player_ids.to_vec(),
-            pending: vec![None; size],
+            pending: std::iter::repeat_with(|| None).take(size).collect(),
             masks: vec![[0.0f32; OUR_SLOTS]; size],
             logits: vec![[f32::NEG_INFINITY; OUR_SLOTS]; size],
             awaiting: false,
@@ -104,7 +104,7 @@ impl StudentBatchAgent {
         if cans.can_agari() {
             return 40;
         }
-        if cans.can_discard() {
+        if cans.can_discard {
             return 0;
         }
         42
