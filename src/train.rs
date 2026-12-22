@@ -768,6 +768,9 @@ fn build_distillation_loss(
             if !record.logits[index].is_finite() {
                 continue;
             }
+            if batch.masks[row * OUR_SLOTS + slot] <= 0.0 {
+                continue;
+            }
             teacher_values[row * OUR_SLOTS + slot] = record.logits[index];
             teacher_mask[row * OUR_SLOTS + slot] = 1.0;
         }
