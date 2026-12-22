@@ -1,0 +1,79 @@
+name: tenhou-scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      shard:
+        description: "data/tenhou-00000.parquet"
+        required: false
+        default: "data/tenhou-00000.parquet"
+      limit_hanchan:
+        description: "stop after N hanchan (0 = whole shard)"
+        required: false
+        default: "2000"
+      replay:
+        description: "1 = full libriichi replay validation, 0 = count only"
+        required: false
+        default: "1"
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/vendor-libriichi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - run: mkdir -p out && df -h . > out/disk.txt && free -m > out/mem.txt
+      - run: cargo build --release --target x86_64-unknown-linux-gnu
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out/hardware_info.json
+      - name: Fetch one shard from Hugging Face
+        run: |
+          set -euo pipefail
+          SHARD="${{ inputs.shard }}"
+          URL="https://huggingface.co/datasets/hhim8826/tenhou-houou-mjai/resolve/main/${SHARD}"
+          TARGET="$RUNNER_TEMP/shard.parquet"
+          curl -sSL --retry 5 --retry-delay 3 -o "$TARGET" "$URL"
+          ls -l "$TARGET" >> out/disk.txt
+          sha256sum "$TARGET" | tee out/shard_sha256.txt
+      - name: Scan and replay validate
+        run: |
+          set -euo pipefail
+          expect=296779243
+          actual=$(stat -c %s "$RUNNER_TEMP/shard.parquet")
+          if [ "$expect" != "$actual" ]; then
+            echo "unexpected shard size: $actual (expected $expect)" >&2
+            exit 1
+          fi
+          /usr/bin/time -v ./target/x86_64-unknown-linux-gnu/release/jong4c tenhou-scan \
+            "$RUNNER_TEMP/shard.parquet" \
+            "${{ inputs.limit_hanchan }}" \
+            "${{ inputs.replay }}" \
+            out/d0_index.txt \
+            > out/tenhou_scan.json 2> out/scan_time.txt || {
+              tail -n 40 out/scan_time.txt >&2
+              exit 1
+            }
+          cat out/tenhou_scan.json
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### tenhou scan"
+            echo '```'
+            cat out/tenhou_scan.json 2>/dev/null || tail -n 20 out/scan_time.txt 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tenhou-scan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/*.json
+            out/*.txt
+          retention-days: 90

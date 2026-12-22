@@ -4,6 +4,7 @@ mod ckpt;
 mod cpu_probe;
 mod hf_fetch;
 mod riichi_bench;
+mod tenhou;
 mod mortal_fast;
 mod mortal_net;
 mod sha256;
@@ -106,6 +107,29 @@ fn run() -> Result<(), String> {
             let report = train_bench::run_train_bench(shape, batch, steps, latency_samples)
                 .map_err(|e| format!("train bench failed: {:#}", e))?;
             println!("{}", train_bench::report_to_json(&report));
+            Ok(())
+        }
+        "tenhou-scan" => {
+            let input = args
+                .next()
+                .ok_or_else(|| "usage: tenhou-scan <parquet> [limit_hanchan] [replay] [index_out]".to_string())?;
+            let limit_hanchan = args
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let replay = args
+                .next()
+                .map(|s| s != "0")
+                .unwrap_or(true);
+            let index_out = args.next().map(std::path::PathBuf::from);
+            let options = tenhou::ScanOptions {
+                limit_hanchan,
+                replay,
+                index_out,
+            };
+            let report = tenhou::scan_shard(std::path::Path::new(&input), &options)
+                .map_err(|e| format!("scan failed: {:#}", e))?;
+            println!("{}", report.to_json());
             Ok(())
         }
         "riichi-dump" => {

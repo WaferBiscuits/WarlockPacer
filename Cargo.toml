@@ -10,6 +10,10 @@ ndarray = "0.16"
 candle-core = "0.9"
 candle-nn = "0.9"
 rayon = "1"
+serde_json = "1"
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "flate2", "lz4", "zstd", "brotli"] }
+arrow-array = "60"
+arrow-schema = "60"
 libriichi = { path = "third_party/Mortal/libriichi", default-features = false }
 
 [profile.release]
