@@ -32,6 +32,16 @@ struct FastBlock {
     attention_b1: Vec<f32>,
 }
 
+#[derive(Default)]
+pub struct FastProbe {
+    pub stem: Vec<f32>,
+    pub resunit1: Vec<f32>,
+    pub gate1: Vec<f32>,
+    pub ca1: Vec<f32>,
+    pub block1: Vec<f32>,
+    pub phi: Vec<f32>,
+}
+
 pub struct MortalFast {
     stem: Vec<f32>,
     blocks: Vec<FastBlock>,
@@ -331,7 +341,7 @@ impl MortalFast {
     }
 
     pub fn q_values(&self, obs: &[f32], mask: &[f32], batch: usize) -> Result<Vec<f32>> {
-        let (_, _, q) = self.forward(obs, mask, batch, false)?;
+        let (_, q) = self.forward(obs, mask, batch, false)?;
         Ok(q)
     }
 
@@ -340,16 +350,20 @@ impl MortalFast {
         obs: &[f32],
         mask: &[f32],
         batch: usize,
-        want_stem: bool,
-    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        probe: bool,
+    ) -> Result<(FastProbe, Vec<f32>)> {
         anyhow::ensure!(obs.len() == batch * PLANES * TILES, "observation shape mismatch");
         anyhow::ensure!(mask.len() == batch * SLOTS, "mask shape mismatch");
         let rows = batch * TILES;
         let mut hidden = self.transpose_input(obs, batch);
         hidden = self.conv(&hidden, rows, PLANES, &self.stem, CHANNELS);
-        let stem = if want_stem { hidden.clone() } else { Vec::new() };
+        let mut report = FastProbe::default();
+        if probe {
+            report.stem = hidden.clone();
+        }
 
-        for block in &self.blocks {
+        for (block_index, block) in self.blocks.iter().enumerate() {
+            let first = probe && block_index == 0;
             let current = &hidden;
             let mut branch = current.clone();
             self.apply_affine(&mut branch, &block.norm_a, CHANNELS);
@@ -358,7 +372,13 @@ impl MortalFast {
             self.add_bias(&mut projected, &block.conv_a_bias, CHANNELS);
             projected.par_iter_mut().for_each(|value| *value = mish_scalar(*value));
             let mut second = self.conv(&projected, rows, CHANNELS, &block.conv_b, CHANNELS);
+            if first {
+                report.resunit1 = second.clone();
+            }
             let gate = self.channel_gate(&second, batch, block);
+            if first {
+                report.gate1 = gate.clone();
+            }
             second.par_chunks_mut(2048).enumerate().for_each(|(chunk_index, chunk)| {
                 let base = chunk_index * 2048;
                 for (offset, value) in chunk.iter_mut().enumerate() {
@@ -366,7 +386,13 @@ impl MortalFast {
                     *value *= gate[flat_index % CHANNELS];
                 }
             });
+            if first {
+                report.ca1 = second.clone();
+            }
             let merged: Vec<f32> = current.iter().zip(second.iter()).map(|(a, b)| a + b).collect();
+            if first {
+                report.block1 = merged.clone();
+            }
             hidden = merged;
         }
 
@@ -388,6 +414,9 @@ impl MortalFast {
             }
         });
 
+        if probe {
+            report.phi = phi.clone();
+        }
         let mut output = vec![0.0f32; batch * (SLOTS + 1)];
         self.gemm(&phi, &self.dqn, &mut output, batch, SLOTS + 1, 1024);
         output.par_chunks_mut(SLOTS + 1).enumerate().for_each(|(sample, row)| {
@@ -419,17 +448,17 @@ impl MortalFast {
                 row[slot] = output[sample * (SLOTS + 1) + 1 + slot];
             }
         });
-        Ok((stem, phi, q))
+        Ok((report, q))
     }
 
-    pub fn stem_to_channel_major(&self, stem: &[f32], batch: usize) -> Vec<f32> {
+    pub fn to_channel_major(&self, values: &[f32], batch: usize, channels: usize) -> Vec<f32> {
         let rows = batch * TILES;
-        let mut out = vec![0.0f32; rows * CHANNELS];
+        let mut out = vec![0.0f32; rows * channels];
         for sample in 0..batch {
-            for channel in 0..CHANNELS {
+            for channel in 0..channels {
                 for tile in 0..TILES {
-                    out[(sample * CHANNELS + channel) * TILES + tile] =
-                        stem[(sample * TILES + tile) * CHANNELS + channel];
+                    out[(sample * channels + channel) * TILES + tile] =
+                        values[(sample * TILES + tile) * channels + channel];
                 }
             }
         }

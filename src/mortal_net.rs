@@ -503,29 +503,56 @@ pub fn run_check_fast(
 ) -> Result<CheckReport> {
     let net = crate::mortal_fast::MortalFast::load(weights)?;
     let started = Instant::now();
-    let (stem, phi, q) = net.forward(&states.planes, &states.masks, states.count, true)?;
+    let (probe, q) = net.forward(&states.planes, &states.masks, states.count, true)?;
     let elapsed = started.elapsed().as_secs_f64();
 
     let mut legal_slot_max = 0.0f64;
     let mut agreement = 0.0f64;
     let mut reference_present = false;
     let mut stem_diff = 0.0f64;
+    let mut resunit1_diff = 0.0f64;
+    let mut gate1_diff = 0.0f64;
+    let mut ca1_diff = 0.0f64;
+    let mut block1_diff = 0.0f64;
     let mut phi_diff = 0.0f64;
     if let Some(dir) = reference_dir {
         let (legal, agree) = compare_q_values(&q, states, dir)?;
         legal_slot_max = legal;
         agreement = agree;
-        let stem_major = net.stem_to_channel_major(&stem, states.count);
+        let block_shape = states.count * MORTAL_CHANNELS * MORTAL_TILES;
         let stem_path = dir.join("torch_stem.f32");
         if stem_path.exists() {
-            let reference_values =
-                load_flat_reference(&stem_path, states.count * MORTAL_CHANNELS * MORTAL_TILES)?;
-            stem_diff = max_abs_diff(&stem_major, &reference_values);
+            let reference_values = load_flat_reference(&stem_path, block_shape)?;
+            let values = net.to_channel_major(&probe.stem, states.count, MORTAL_CHANNELS);
+            stem_diff = max_abs_diff(&values, &reference_values);
+        }
+        let resunit_path = dir.join("torch_resunit1.f32");
+        if resunit_path.exists() {
+            let reference_values = load_flat_reference(&resunit_path, block_shape)?;
+            let values = net.to_channel_major(&probe.resunit1, states.count, MORTAL_CHANNELS);
+            resunit1_diff = max_abs_diff(&values, &reference_values);
+        }
+        let gate_path = dir.join("torch_gate1.f32");
+        if gate_path.exists() {
+            let reference_values = load_flat_reference(&gate_path, states.count * MORTAL_CHANNELS)?;
+            gate1_diff = max_abs_diff(&probe.gate1, &reference_values);
+        }
+        let ca_path = dir.join("torch_ca1.f32");
+        if ca_path.exists() {
+            let reference_values = load_flat_reference(&ca_path, block_shape)?;
+            let values = net.to_channel_major(&probe.ca1, states.count, MORTAL_CHANNELS);
+            ca1_diff = max_abs_diff(&values, &reference_values);
+        }
+        let block_path = dir.join("torch_block1.f32");
+        if block_path.exists() {
+            let reference_values = load_flat_reference(&block_path, block_shape)?;
+            let values = net.to_channel_major(&probe.block1, states.count, MORTAL_CHANNELS);
+            block1_diff = max_abs_diff(&values, &reference_values);
         }
         let phi_path = dir.join("torch_phi.f32");
         if phi_path.exists() {
             let reference_values = load_flat_reference(&phi_path, states.count * 1024)?;
-            phi_diff = max_abs_diff(&phi, &reference_values);
+            phi_diff = max_abs_diff(&probe.phi, &reference_values);
         }
         reference_present = true;
     }
@@ -557,12 +584,12 @@ pub fn run_check_fast(
         legal_slot_max_abs_diff: legal_slot_max,
         argmax_agreement: agreement,
         stem_max_abs_diff: stem_diff,
-        resunit1_max_abs_diff: 0.0,
+        resunit1_max_abs_diff: resunit1_diff,
         mean1_max_abs_diff: 0.0,
         peak1_max_abs_diff: 0.0,
-        gate1_max_abs_diff: 0.0,
-        ca1_max_abs_diff: 0.0,
-        block1_max_abs_diff: 0.0,
+        gate1_max_abs_diff: gate1_diff,
+        ca1_max_abs_diff: ca1_diff,
+        block1_max_abs_diff: block1_diff,
         phi_max_abs_diff: phi_diff,
         batch1_p50_ms: percentile(&latencies, 0.5),
         batch1_p95_ms: percentile(&latencies, 0.95),
