@@ -27,27 +27,34 @@ def main():
     mortal_sd = state["mortal"]
     dqn_sd = state["current_dqn"]
 
-    first_weight = mortal_sd["encoder.0.weight"]
-    conv_channels = int(first_weight.shape[0])
-    in_channels = int(first_weight.shape[1])
-    block_indices = sorted(
-        {
-            int(key.split(".")[1])
-            for key, value in mortal_sd.items()
-            if value.ndim == 3
-            and int(value.shape[0]) == conv_channels
-            and int(value.shape[1]) == conv_channels
-            and int(value.shape[2]) == 3
-        }
+    expected_in_channels = 1012
+    conv_weights = {
+        key: value
+        for key, value in mortal_sd.items()
+        if value.ndim == 3 and int(value.shape[2]) == 3
+    }
+    stem_key = next(
+        key for key, value in conv_weights.items() if int(value.shape[1]) == expected_in_channels
     )
-    num_blocks = len(block_indices)
+    conv_channels = int(conv_weights[stem_key].shape[0])
+    in_channels = int(conv_weights[stem_key].shape[1])
+    num_blocks = sum(
+        1
+        for value in conv_weights.values()
+        if int(value.shape[0]) == conv_channels and int(value.shape[1]) == conv_channels
+    )
 
     brain = Brain(
         conv_channels=conv_channels, num_blocks=num_blocks, is_oracle=False, version=4
     ).eval()
     dqn = DQN(version=4).eval()
-    brain.load_state_dict(mortal_sd)
-    dqn.load_state_dict(dqn_sd)
+    try:
+        brain.load_state_dict(mortal_sd, strict=True)
+        dqn.load_state_dict(dqn_sd, strict=True)
+    except RuntimeError as error:
+        print("first mortal keys:", list(mortal_sd)[:12])
+        print("first dqn keys:", list(dqn_sd)[:12])
+        raise error
 
     parameter_count = sum(p.numel() for p in brain.parameters()) + sum(
         p.numel() for p in dqn.parameters()
