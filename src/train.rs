@@ -692,7 +692,9 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
             report.reached_end = true;
             break;
         }
-        let planes = Tensor::from_vec(batch.planes.clone(), (count, TILES, PLANES), &device)?;
+        let planes = Tensor::from_vec(batch.planes.clone(), (count, PLANES, TILES), &device)?
+            .transpose(1, 2)?
+            .contiguous()?;
         let scalars = Tensor::from_vec(batch.scalars.clone(), (count, SCALARS), &device)?;
         let masks = Tensor::from_vec(batch.masks.clone(), (count, OUR_SLOTS), &device)?;
         let actions = Tensor::from_vec(batch.actions.clone(), count, &device)?;
