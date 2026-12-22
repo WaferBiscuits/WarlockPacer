@@ -3,6 +3,7 @@ mod budget;
 mod ckpt;
 mod cpu_probe;
 mod hf_fetch;
+mod label;
 mod riichi_bench;
 mod tenhou;
 mod mortal_fast;
@@ -107,6 +108,29 @@ fn run() -> Result<(), String> {
             let report = train_bench::run_train_bench(shape, batch, steps, latency_samples)
                 .map_err(|e| format!("train bench failed: {:#}", e))?;
             println!("{}", train_bench::report_to_json(&report));
+            Ok(())
+        }
+        "mortal-label" => {
+            let shard = args
+                .next()
+                .ok_or_else(|| "usage: mortal-label <shard.parquet> <out.bin> <weights.safetensors> [chunk] [max_states]".to_string())?;
+            let out = args
+                .next()
+                .ok_or_else(|| "usage: mortal-label <shard.parquet> <out.bin> <weights.safetensors> [chunk] [max_states]".to_string())?;
+            let weights = args
+                .next()
+                .ok_or_else(|| "usage: mortal-label <shard.parquet> <out.bin> <weights.safetensors> [chunk] [max_states]".to_string())?;
+            let chunk = args.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(64);
+            let max_states = args.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let options = label::LabelOptions { chunk, max_states };
+            let report = label::run_label(
+                std::path::Path::new(&shard),
+                std::path::Path::new(&out),
+                std::path::Path::new(&weights),
+                &options,
+            )
+            .map_err(|e| format!("label failed: {:#}", e))?;
+            println!("{}", report.to_json());
             Ok(())
         }
         "tenhou-scan" => {
