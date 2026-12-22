@@ -145,7 +145,7 @@ impl LabelCursor {
 
 fn half_to_f32(raw: u16) -> f32 {
     let sign = u32::from(raw & 0x8000) << 16;
-    let exponent = (raw >> 10) & 0x1f;
+    let exponent = u32::from((raw >> 10) & 0x1f);
     let mantissa = u32::from(raw & 0x03ff);
     if exponent == 0 {
         if mantissa == 0 {
@@ -484,8 +484,8 @@ impl AdamW {
                     (grad.sqr()? * (1.0 - self.beta2))?,
                 ),
             };
-            let corrected_moment = (moment / bias1)?;
-            let corrected_velocity = (velocity / bias2)?;
+            let corrected_moment = (moment.clone() / bias1)?;
+            let corrected_velocity = (velocity.clone() / bias2)?;
             let denominator = (corrected_velocity.sqrt()? + self.eps)?;
             let adaptive = (corrected_moment / denominator)?;
             let weight = var.as_tensor();
