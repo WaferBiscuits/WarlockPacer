@@ -503,16 +503,30 @@ pub fn run_check_fast(
 ) -> Result<CheckReport> {
     let net = crate::mortal_fast::MortalFast::load(weights)?;
     let started = Instant::now();
-    let q = net.q_values(&states.planes, &states.masks, states.count)?;
+    let (stem, phi, q) = net.forward(&states.planes, &states.masks, states.count, true)?;
     let elapsed = started.elapsed().as_secs_f64();
 
     let mut legal_slot_max = 0.0f64;
     let mut agreement = 0.0f64;
     let mut reference_present = false;
+    let mut stem_diff = 0.0f64;
+    let mut phi_diff = 0.0f64;
     if let Some(dir) = reference_dir {
         let (legal, agree) = compare_q_values(&q, states, dir)?;
         legal_slot_max = legal;
         agreement = agree;
+        let stem_major = net.stem_to_channel_major(&stem, states.count);
+        let stem_path = dir.join("torch_stem.f32");
+        if stem_path.exists() {
+            let reference_values =
+                load_flat_reference(&stem_path, states.count * MORTAL_CHANNELS * MORTAL_TILES)?;
+            stem_diff = max_abs_diff(&stem_major, &reference_values);
+        }
+        let phi_path = dir.join("torch_phi.f32");
+        if phi_path.exists() {
+            let reference_values = load_flat_reference(&phi_path, states.count * 1024)?;
+            phi_diff = max_abs_diff(&phi, &reference_values);
+        }
         reference_present = true;
     }
 
@@ -542,14 +556,14 @@ pub fn run_check_fast(
         reference_present,
         legal_slot_max_abs_diff: legal_slot_max,
         argmax_agreement: agreement,
-        stem_max_abs_diff: 0.0,
+        stem_max_abs_diff: stem_diff,
         resunit1_max_abs_diff: 0.0,
         mean1_max_abs_diff: 0.0,
         peak1_max_abs_diff: 0.0,
         gate1_max_abs_diff: 0.0,
         ca1_max_abs_diff: 0.0,
         block1_max_abs_diff: 0.0,
-        phi_max_abs_diff: 0.0,
+        phi_max_abs_diff: phi_diff,
         batch1_p50_ms: percentile(&latencies, 0.5),
         batch1_p95_ms: percentile(&latencies, 0.95),
         throughput_states_per_second: states.count as f64 / elapsed.max(1e-9),

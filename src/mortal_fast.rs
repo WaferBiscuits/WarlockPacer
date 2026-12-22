@@ -331,11 +331,23 @@ impl MortalFast {
     }
 
     pub fn q_values(&self, obs: &[f32], mask: &[f32], batch: usize) -> Result<Vec<f32>> {
+        let (_, _, q) = self.forward(obs, mask, batch, false)?;
+        Ok(q)
+    }
+
+    pub fn forward(
+        &self,
+        obs: &[f32],
+        mask: &[f32],
+        batch: usize,
+        want_stem: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
         anyhow::ensure!(obs.len() == batch * PLANES * TILES, "observation shape mismatch");
         anyhow::ensure!(mask.len() == batch * SLOTS, "mask shape mismatch");
         let rows = batch * TILES;
         let mut hidden = self.transpose_input(obs, batch);
         hidden = self.conv(&hidden, rows, PLANES, &self.stem, CHANNELS);
+        let stem = if want_stem { hidden.clone() } else { Vec::new() };
 
         for block in &self.blocks {
             let current = &hidden;
@@ -407,7 +419,21 @@ impl MortalFast {
                 row[slot] = output[sample * (SLOTS + 1) + 1 + slot];
             }
         });
-        Ok(q)
+        Ok((stem, phi, q))
+    }
+
+    pub fn stem_to_channel_major(&self, stem: &[f32], batch: usize) -> Vec<f32> {
+        let rows = batch * TILES;
+        let mut out = vec![0.0f32; rows * CHANNELS];
+        for sample in 0..batch {
+            for channel in 0..CHANNELS {
+                for tile in 0..TILES {
+                    out[(sample * CHANNELS + channel) * TILES + tile] =
+                        stem[(sample * TILES + tile) * CHANNELS + channel];
+                }
+            }
+        }
+        out
     }
 }
 
