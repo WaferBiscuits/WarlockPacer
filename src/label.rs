@@ -42,6 +42,7 @@ pub struct LabelReport {
     pub batches: u64,
     pub avg_legal_kept: f32,
     pub threads: usize,
+    pub skipped: u64,
 }
 
 impl LabelReport {
@@ -55,6 +56,7 @@ impl LabelReport {
                 "  \"hanchan\": {},\n",
                 "  \"decisions\": {},\n",
                 "  \"written\": {},\n",
+                "  \"skipped_hanchan\": {},\n",
                 "  \"replay_failures\": {},\n",
                 "  \"parse_failures\": {},\n",
                 "  \"batches\": {},\n",
@@ -73,6 +75,7 @@ impl LabelReport {
             self.hanchan,
             self.decisions,
             self.written,
+            self.skipped,
             self.replay_failures,
             self.parse_failures,
             self.batches,
@@ -302,6 +305,8 @@ pub struct LabelOptions {
     pub max_states: u64,
     pub threads: usize,
     pub max_hanchan: u64,
+    pub start_hanchan: u64,
+    pub ordinal_base: u64,
 }
 
 impl Default for LabelOptions {
@@ -311,6 +316,8 @@ impl Default for LabelOptions {
             max_states: 0,
             threads: 4,
             max_hanchan: 0,
+            start_hanchan: 0,
+            ordinal_base: 0,
         }
     }
 }
@@ -363,6 +370,10 @@ pub fn run_label(
         let mut games: Vec<Vec<Event>> = Vec::new();
         for row in 0..batch.num_rows() {
             if int8_at(kyoku, row)? != HANCHAN_KYOKU_FIRST {
+                continue;
+            }
+            if report.skipped < options.start_hanchan {
+                report.skipped += 1;
                 continue;
             }
             let payload = string_at(events_column, row)?;
@@ -420,7 +431,7 @@ pub fn run_label(
             let keep = (allowed as usize) * RECORD_BYTES;
             for index in 0..allowed as usize {
                 let base = index * RECORD_BYTES;
-                let ordinal = (report.written + index as u64) as u32;
+                let ordinal = (options.ordinal_base + report.written + index as u64) as u32;
                 bytes[base..base + 4].copy_from_slice(&ordinal.to_le_bytes());
             }
             writer.write_all(&bytes[..keep])?;

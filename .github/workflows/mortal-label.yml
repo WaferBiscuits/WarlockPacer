@@ -26,6 +26,14 @@ on:
         description: "0 = all, otherwise cap hanchan"
         required: false
         default: "0"
+      start_hanchan:
+        description: "skip this many hanchan before labeling"
+        required: false
+        default: "0"
+      ordinal_base:
+        description: "global ordinal offset for sharded labeling"
+        required: false
+        default: "0"
       publish:
         description: "upload labels to the labels-latest release"
         type: boolean
@@ -101,6 +109,8 @@ jobs:
             "${{ inputs.max_states }}" \
             "${{ inputs.max_hanchan }}" \
             "${{ inputs.threads }}" \
+            "${{ inputs.start_hanchan }}" \
+            "${{ inputs.ordinal_base }}" \
             > out/label_report.json 2> out/label_time.txt || {
               tail -n 40 out/label_time.txt >&2
               exit 1

@@ -137,11 +137,15 @@ fn run() -> Result<(), String> {
             let max_states = args.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
             let max_hanchan = args.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
             let threads = args.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(4);
+            let start_hanchan = args.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let ordinal_base = args.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
             let options = label::LabelOptions {
                 chunk,
                 max_states,
                 threads,
                 max_hanchan,
+                start_hanchan,
+                ordinal_base,
             };
             let report = label::run_label(
                 std::path::Path::new(&shard),
@@ -334,7 +338,7 @@ fn run() -> Result<(), String> {
 }
 
 fn usage_label() -> String {
-    "usage: mortal-label <shard.parquet> <out.bin> <weights.safetensors> [chunk] [max_states] [max_hanchan] [threads]".to_string()
+    "usage: mortal-label <shard.parquet> <out.bin> <weights.safetensors> [chunk] [max_states] [max_hanchan] [threads] [start_hanchan] [ordinal_base]".to_string()
 }
 
 fn usage_arena() -> String {
