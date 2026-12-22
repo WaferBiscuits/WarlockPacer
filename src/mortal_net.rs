@@ -592,7 +592,11 @@ pub fn run_check_fast(
         ca1_max_abs_diff: ca1_diff,
         block1_max_abs_diff: block1_diff,
         phi_max_abs_diff: phi_diff,
-        conv_only_ms_per_state: 0.0,
+        conv_only_ms_per_state: net.time_convolutions(
+            states.count * MORTAL_TILES,
+            MORTAL_BLOCKS * 2,
+        ) * 1000.0
+            / states.count.max(1) as f64,
         batch1_p50_ms: percentile(&latencies, 0.5),
         batch1_p95_ms: percentile(&latencies, 0.95),
         throughput_states_per_second: states.count as f64 / elapsed.max(1e-9),

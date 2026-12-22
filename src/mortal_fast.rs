@@ -538,42 +538,42 @@ unsafe fn accumulate_eight_rows_avx2(
         for depth in 0..k {
             let source = _mm256_loadu_ps(b_ptr.add(depth * n + column));
             acc0 = _mm256_fmadd_ps(
-                _mm256_broadcast_ss(a_ptr.add((base_row) * k + depth)),
+                _mm256_broadcast_ss(&*a_ptr.add((base_row) * k + depth)),
                 source,
                 acc0,
             );
             acc1 = _mm256_fmadd_ps(
-                _mm256_broadcast_ss(a_ptr.add((base_row + 1) * k + depth)),
+                _mm256_broadcast_ss(&*a_ptr.add((base_row + 1) * k + depth)),
                 source,
                 acc1,
             );
             acc2 = _mm256_fmadd_ps(
-                _mm256_broadcast_ss(a_ptr.add((base_row + 2) * k + depth)),
+                _mm256_broadcast_ss(&*a_ptr.add((base_row + 2) * k + depth)),
                 source,
                 acc2,
             );
             acc3 = _mm256_fmadd_ps(
-                _mm256_broadcast_ss(a_ptr.add((base_row + 3) * k + depth)),
+                _mm256_broadcast_ss(&*a_ptr.add((base_row + 3) * k + depth)),
                 source,
                 acc3,
             );
             acc4 = _mm256_fmadd_ps(
-                _mm256_broadcast_ss(a_ptr.add((base_row + 4) * k + depth)),
+                _mm256_broadcast_ss(&*a_ptr.add((base_row + 4) * k + depth)),
                 source,
                 acc4,
             );
             acc5 = _mm256_fmadd_ps(
-                _mm256_broadcast_ss(a_ptr.add((base_row + 5) * k + depth)),
+                _mm256_broadcast_ss(&*a_ptr.add((base_row + 5) * k + depth)),
                 source,
                 acc5,
             );
             acc6 = _mm256_fmadd_ps(
-                _mm256_broadcast_ss(a_ptr.add((base_row + 6) * k + depth)),
+                _mm256_broadcast_ss(&*a_ptr.add((base_row + 6) * k + depth)),
                 source,
                 acc6,
             );
             acc7 = _mm256_fmadd_ps(
-                _mm256_broadcast_ss(a_ptr.add((base_row + 7) * k + depth)),
+                _mm256_broadcast_ss(&*a_ptr.add((base_row + 7) * k + depth)),
                 source,
                 acc7,
             );
