@@ -249,16 +249,11 @@ impl MortalFast {
     }
 
     fn gemm(&self, a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, k: usize) {
-        let chunk_rows = 16;
-        out.par_chunks_mut(chunk_rows * n).enumerate().for_each(|(chunk_index, block)| {
-            let base_row = chunk_index * chunk_rows;
+        let rows_per_tile = 8usize;
+        out.par_chunks_mut(rows_per_tile * n).enumerate().for_each(|(chunk_index, block)| {
+            let base_row = chunk_index * rows_per_tile;
             let rows_here = block.len() / n;
-            for local in 0..rows_here {
-                let row = base_row + local;
-                let a_row = &a[row * k..(row + 1) * k];
-                let target = &mut block[local * n..(local + 1) * n];
-                accumulate_row(a_row, b, target, n, k);
-            }
+            accumulate_tile(a, b, block, base_row, rows_here, n, k);
         });
     }
 
@@ -379,11 +374,14 @@ impl MortalFast {
             if first {
                 report.gate1 = gate.clone();
             }
+            let rows_per_sample = TILES * CHANNELS;
             second.par_chunks_mut(2048).enumerate().for_each(|(chunk_index, chunk)| {
                 let base = chunk_index * 2048;
                 for (offset, value) in chunk.iter_mut().enumerate() {
                     let flat_index = base + offset;
-                    *value *= gate[flat_index % CHANNELS];
+                    let channel = flat_index % CHANNELS;
+                    let sample = flat_index / rows_per_sample;
+                    *value *= gate[sample * CHANNELS + channel];
                 }
             });
             if first {
@@ -477,34 +475,44 @@ fn sigmoid_scalar(value: f32) -> f32 {
     1.0 / (1.0 + (-value).exp())
 }
 
-fn accumulate_row(a_row: &[f32], b: &[f32], target: &mut [f32], n: usize, k: usize) {
-    target.fill(0.0);
+fn accumulate_tile(
+    a: &[f32],
+    b: &[f32],
+    block: &mut [f32],
+    base_row: usize,
+    rows_here: usize,
+    n: usize,
+    k: usize,
+) {
+    block.fill(0.0);
     let mut column = 0usize;
     while column + 4 <= n {
-        let mut acc0 = 0.0f32;
-        let mut acc1 = 0.0f32;
-        let mut acc2 = 0.0f32;
-        let mut acc3 = 0.0f32;
+        let mut acc = [[0.0f32; 4]; 8];
         for depth in 0..k {
-            let weight = a_row[depth];
-            let base = depth * n + column;
-            acc0 += weight * b[base];
-            acc1 += weight * b[base + 1];
-            acc2 += weight * b[base + 2];
-            acc3 += weight * b[base + 3];
+            let source = &b[depth * n + column..depth * n + column + 4];
+            for row in 0..rows_here {
+                let weight = a[(base_row + row) * k + depth];
+                acc[row][0] += weight * source[0];
+                acc[row][1] += weight * source[1];
+                acc[row][2] += weight * source[2];
+                acc[row][3] += weight * source[3];
+            }
         }
-        target[column] = acc0;
-        target[column + 1] = acc1;
-        target[column + 2] = acc2;
-        target[column + 3] = acc3;
+        for row in 0..rows_here {
+            let target = &mut block[row * n + column..row * n + column + 4];
+            target.copy_from_slice(&acc[row]);
+        }
         column += 4;
     }
     while column < n {
-        let mut acc = 0.0f32;
-        for depth in 0..k {
-            acc += a_row[depth] * b[depth * n + column];
+        for row in 0..rows_here {
+            let mut acc = 0.0f32;
+            let a_row = &a[(base_row + row) * k..(base_row + row + 1) * k];
+            for depth in 0..k {
+                acc += a_row[depth] * b[depth * n + column];
+            }
+            block[row * n + column] = acc;
         }
-        target[column] = acc;
         column += 1;
     }
 }
