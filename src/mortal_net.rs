@@ -139,7 +139,7 @@ fn attention_gate(x: &Tensor, weights: &BlockWeights) -> Result<Tensor> {
         .relu()?
         .matmul(&weights.attention_w1)?
         .broadcast_add(&weights.attention_b1)?;
-    sigmoid(&(&mean + &peak)?)
+    Ok(sigmoid(&(&mean + &peak)?)?)
 }
 
 fn channel_attention(x: &Tensor, weights: &BlockWeights) -> Result<Tensor> {
