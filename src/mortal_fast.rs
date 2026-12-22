@@ -261,11 +261,18 @@ impl MortalFast {
 
     fn gemm(&self, a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, k: usize) {
         let rows_per_tile = 8usize;
-        out.par_chunks_mut(rows_per_tile * n).enumerate().for_each(|(chunk_index, block)| {
-            let base_row = chunk_index * rows_per_tile;
-            let rows_here = block.len() / n;
-            accumulate_tile(a, b, block, base_row, rows_here, n, k);
-        });
+        let depth_panel = 32usize;
+        out.fill(0.0);
+        let mut depth_start = 0usize;
+        while depth_start < k {
+            let depth_count = depth_panel.min(k - depth_start);
+            out.par_chunks_mut(rows_per_tile * n).enumerate().for_each(|(chunk_index, block)| {
+                let base_row = chunk_index * rows_per_tile;
+                let rows_here = block.len() / n;
+                accumulate_tile(a, b, block, base_row, rows_here, n, k, depth_start, depth_count);
+            });
+            depth_start += depth_count;
+        }
     }
 
     fn apply_affine(&self, values: &mut [f32], affine: &Affine, channels: usize) {
@@ -524,6 +531,8 @@ fn accumulate_tile(
     rows_here: usize,
     n: usize,
     k: usize,
+    depth_start: usize,
+    depth_count: usize,
 ) {
     #[cfg(target_arch = "x86_64")]
     {
@@ -531,11 +540,13 @@ fn accumulate_tile(
             && std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
         {
-            unsafe { accumulate_eight_rows_avx2(a, b, block, base_row, n, k) };
+            unsafe {
+                accumulate_eight_rows_avx2(a, b, block, base_row, n, k, depth_start, depth_count)
+            };
             return;
         }
     }
-    accumulate_tile_scalar(a, b, block, base_row, rows_here, n, k);
+    accumulate_tile_scalar(a, b, block, base_row, rows_here, n, k, depth_start, depth_count);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -547,16 +558,26 @@ unsafe fn accumulate_eight_rows_avx2(
     base_row: usize,
     n: usize,
     k: usize,
+    depth_start: usize,
+    depth_count: usize,
 ) {
     use std::arch::x86_64::{
-        _mm256_broadcast_ss, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+        _mm256_broadcast_ss, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_storeu_ps,
     };
-    block.fill(0.0);
     let a_ptr = a.as_ptr();
     let b_ptr = b.as_ptr();
+    let out_ptr = block.as_mut_ptr();
+    let depth_end = depth_start + depth_count;
     let mut column = 0usize;
     while column + 8 <= n {
-        let mut acc0 = _mm256_setzero_ps();
+        let mut acc0 = _mm256_loadu_ps(out_ptr.add(column));
+        let mut acc1 = _mm256_loadu_ps(out_ptr.add(n + column));
+        let mut acc2 = _mm256_loadu_ps(out_ptr.add(2 * n + column));
+        let mut acc3 = _mm256_loadu_ps(out_ptr.add(3 * n + column));
+        let mut acc4 = _mm256_loadu_ps(out_ptr.add(4 * n + column));
+        let mut acc5 = _mm256_loadu_ps(out_ptr.add(5 * n + column));
+        let mut acc6 = _mm256_loadu_ps(out_ptr.add(6 * n + column));
+        let mut acc7 = _mm256_loadu_ps(out_ptr.add(7 * n + column));
         let mut acc1 = _mm256_setzero_ps();
         let mut acc2 = _mm256_setzero_ps();
         let mut acc3 = _mm256_setzero_ps();
@@ -564,7 +585,7 @@ unsafe fn accumulate_eight_rows_avx2(
         let mut acc5 = _mm256_setzero_ps();
         let mut acc6 = _mm256_setzero_ps();
         let mut acc7 = _mm256_setzero_ps();
-        for depth in 0..k {
+        for depth in depth_start..depth_end {
             let source = _mm256_loadu_ps(b_ptr.add(depth * n + column));
             acc0 = _mm256_fmadd_ps(
                 _mm256_broadcast_ss(&*a_ptr.add((base_row) * k + depth)),
@@ -607,7 +628,6 @@ unsafe fn accumulate_eight_rows_avx2(
                 acc7,
             );
         }
-        let out_ptr = block.as_mut_ptr();
         _mm256_storeu_ps(out_ptr.add(column), acc0);
         _mm256_storeu_ps(out_ptr.add(n + column), acc1);
         _mm256_storeu_ps(out_ptr.add(2 * n + column), acc2);
@@ -621,8 +641,8 @@ unsafe fn accumulate_eight_rows_avx2(
     while column < n {
         for row in 0..8 {
             let a_row = &a[(base_row + row) * k..(base_row + row + 1) * k];
-            let mut acc = 0.0f32;
-            for depth in 0..k {
+            let mut acc = block[row * n + column];
+            for depth in depth_start..depth_end {
                 acc += a_row[depth] * b[depth * n + column];
             }
             block[row * n + column] = acc;
@@ -639,12 +659,19 @@ fn accumulate_tile_scalar(
     rows_here: usize,
     n: usize,
     k: usize,
+    depth_start: usize,
+    depth_count: usize,
 ) {
-    block.fill(0.0);
+    let depth_end = depth_start + depth_count;
     let mut column = 0usize;
     while column + 4 <= n {
         let mut acc = [[0.0f32; 4]; 8];
-        for depth in 0..k {
+        for row in 0..rows_here {
+            for lane in 0..4 {
+                acc[row][lane] = block[row * n + column + lane];
+            }
+        }
+        for depth in depth_start..depth_end {
             let source = &b[depth * n + column..depth * n + column + 4];
             for row in 0..rows_here {
                 let weight = a[(base_row + row) * k + depth];
@@ -656,15 +683,17 @@ fn accumulate_tile_scalar(
         }
         for row in 0..rows_here {
             let target = &mut block[row * n + column..row * n + column + 4];
-            target.copy_from_slice(&acc[row]);
+            for lane in 0..4 {
+                target[lane] = acc[row][lane];
+            }
         }
         column += 4;
     }
     while column < n {
         for row in 0..rows_here {
-            let mut acc = 0.0f32;
             let a_row = &a[(base_row + row) * k..(base_row + row + 1) * k];
-            for depth in 0..k {
+            let mut acc = block[row * n + column];
+            for depth in depth_start..depth_end {
                 acc += a_row[depth] * b[depth * n + column];
             }
             block[row * n + column] = acc;
