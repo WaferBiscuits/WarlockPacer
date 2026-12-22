@@ -112,7 +112,14 @@ def main():
             )
 
         stem_out = brain.encoder.net[0](obs_tensor)
-        block_out = brain.encoder.net[1](stem_out)
+        first_block = brain.encoder.net[1]
+        res_unit_out = first_block.res_unit(stem_out)
+        gate = (
+            first_block.ca.shared_mlp(res_unit_out.mean(-1))
+            + first_block.ca.shared_mlp(res_unit_out.amax(-1))
+        ).sigmoid()
+        ca_out = gate.unsqueeze(-1) * res_unit_out
+        block_out = ca_out + stem_out
         phi = brain(obs_tensor)
         q = dqn(phi, mask_tensor)
 
@@ -121,6 +128,9 @@ def main():
     reference = q_legal.to(torch.float32).contiguous().numpy()
     reference.tofile(reference_dir / "torch_q.f32")
     stem_out.to(torch.float32).contiguous().numpy().tofile(reference_dir / "torch_stem.f32")
+    res_unit_out.to(torch.float32).contiguous().numpy().tofile(reference_dir / "torch_resunit1.f32")
+    gate.to(torch.float32).contiguous().numpy().tofile(reference_dir / "torch_gate1.f32")
+    ca_out.to(torch.float32).contiguous().numpy().tofile(reference_dir / "torch_ca1.f32")
     block_out.to(torch.float32).contiguous().numpy().tofile(reference_dir / "torch_block1.f32")
     phi.to(torch.float32).contiguous().numpy().tofile(reference_dir / "torch_phi.f32")
     argmax_reference = q.argmax(-1).to(torch.int64).numpy()

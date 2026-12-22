@@ -123,7 +123,7 @@ fn amax_over_time(x: &Tensor) -> Result<Tensor> {
     Ok(acc.reshape((batch, channels))?)
 }
 
-fn channel_attention(x: &Tensor, weights: &BlockWeights) -> Result<Tensor> {
+fn attention_gate(x: &Tensor, weights: &BlockWeights) -> Result<Tensor> {
     let (batch, channels, length) = x.dims3()?;
     let mean = x.sum_keepdim(2)?.affine(1.0 / length as f64, 0.0)?.reshape((batch, channels))?;
     let peak = amax_over_time(x)?;
@@ -139,8 +139,13 @@ fn channel_attention(x: &Tensor, weights: &BlockWeights) -> Result<Tensor> {
         .relu()?
         .matmul(&weights.attention_w1)?
         .broadcast_add(&weights.attention_b1)?;
-    let gate = sigmoid(&(&mean + &peak)?)?.reshape((batch, channels, 1))?;
-    Ok(x.broadcast_mul(&gate)?)
+    sigmoid(&(&mean + &peak)?)
+}
+
+fn channel_attention(x: &Tensor, weights: &BlockWeights) -> Result<Tensor> {
+    let gate = attention_gate(x, weights)?;
+    let (batch, channels, _length) = x.dims3()?;
+    Ok(x.broadcast_mul(&gate.reshape((batch, channels, 1))?)?)
 }
 
 impl MortalNet {
@@ -250,6 +255,24 @@ impl MortalNet {
     pub fn encode(&self, obs: &Tensor) -> Result<Tensor> {
         let (_, _, phi) = self.encode_stages(obs)?;
         Ok(phi)
+    }
+
+    pub fn block1_stages(&self, obs: &Tensor) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        let hidden = conv1d(obs, &self.stem, None)?;
+        let block = self
+            .blocks
+            .first()
+            .ok_or_else(|| anyhow!("model has no blocks"))?;
+        let branch = block.norm_a.apply(&hidden)?;
+        let branch = mish(&branch)?;
+        let branch = conv1d(&branch, &block.conv_a, Some(&block.conv_a_bias))?;
+        let branch = mish(&branch)?;
+        let branch = conv1d(&branch, &block.conv_b, None)?;
+        let gate = attention_gate(&branch, block)?;
+        let (batch, channels, _length) = branch.dims3()?;
+        let gated = branch.broadcast_mul(&gate.reshape((batch, channels, 1))?)?;
+        let merged = (&hidden + &gated)?;
+        Ok((branch, gate, gated, merged))
     }
 
     pub fn q_values(&self, obs: &Tensor, mask: &Tensor) -> Result<Tensor> {
@@ -387,6 +410,9 @@ pub struct CheckReport {
     pub legal_slot_max_abs_diff: f64,
     pub argmax_agreement: f64,
     pub stem_max_abs_diff: f64,
+    pub resunit1_max_abs_diff: f64,
+    pub gate1_max_abs_diff: f64,
+    pub ca1_max_abs_diff: f64,
     pub block1_max_abs_diff: f64,
     pub phi_max_abs_diff: f64,
     pub batch1_p50_ms: f64,
@@ -453,6 +479,9 @@ pub fn run_check(
     let mut agreement = 0.0f64;
     let mut reference_present = false;
     let mut stem_diff = 0.0f64;
+    let mut resunit1_diff = 0.0f64;
+    let mut gate1_diff = 0.0f64;
+    let mut ca1_diff = 0.0f64;
     let mut block1_diff = 0.0f64;
     let mut phi_diff = 0.0f64;
 
@@ -490,15 +519,37 @@ pub fn run_check(
         let stem_values = stem_out.flatten_all()?.to_vec1::<f32>()?;
         let block_values = first_block.flatten_all()?.to_vec1::<f32>()?;
         let phi_values = phi.flatten_all()?.to_vec1::<f32>()?;
+
+        let (branch, gate, gated, merged) = net.block1_stages(&obs)?;
+        let branch_values = branch.flatten_all()?.to_vec1::<f32>()?;
+        let gate_values = gate.flatten_all()?.to_vec1::<f32>()?;
+        let gated_values = gated.flatten_all()?.to_vec1::<f32>()?;
+        let merged_values = merged.flatten_all()?.to_vec1::<f32>()?;
+
         let stem_path = dir.join("torch_stem.f32");
         if stem_path.exists() {
             let reference_values = load_flat_reference(&stem_path, states.count * MORTAL_CHANNELS * MORTAL_TILES)?;
             stem_diff = max_abs_diff(&stem_values, &reference_values);
         }
+        let resunit_path = dir.join("torch_resunit1.f32");
+        if resunit_path.exists() {
+            let reference_values = load_flat_reference(&resunit_path, states.count * MORTAL_CHANNELS * MORTAL_TILES)?;
+            resunit1_diff = max_abs_diff(&branch_values, &reference_values);
+        }
+        let gate_path = dir.join("torch_gate1.f32");
+        if gate_path.exists() {
+            let reference_values = load_flat_reference(&gate_path, states.count * MORTAL_CHANNELS)?;
+            gate1_diff = max_abs_diff(&gate_values, &reference_values);
+        }
+        let ca_path = dir.join("torch_ca1.f32");
+        if ca_path.exists() {
+            let reference_values = load_flat_reference(&ca_path, states.count * MORTAL_CHANNELS * MORTAL_TILES)?;
+            ca1_diff = max_abs_diff(&gated_values, &reference_values);
+        }
         let block_path = dir.join("torch_block1.f32");
         if block_path.exists() {
             let reference_values = load_flat_reference(&block_path, states.count * MORTAL_CHANNELS * MORTAL_TILES)?;
-            block1_diff = max_abs_diff(&block_values, &reference_values);
+            block1_diff = max_abs_diff(&merged_values, &reference_values);
         }
         let phi_path = dir.join("torch_phi.f32");
         if phi_path.exists() {
@@ -543,6 +594,9 @@ pub fn run_check(
         legal_slot_max_abs_diff: legal_slot_max,
         argmax_agreement: agreement,
         stem_max_abs_diff: stem_diff,
+        resunit1_max_abs_diff: resunit1_diff,
+        gate1_max_abs_diff: gate1_diff,
+        ca1_max_abs_diff: ca1_diff,
         block1_max_abs_diff: block1_diff,
         phi_max_abs_diff: phi_diff,
         batch1_p50_ms: percentile(&latencies, 0.5),
@@ -554,7 +608,7 @@ pub fn run_check(
 
 pub fn check_report_to_json(report: &CheckReport) -> String {
     format!(
-        "{{\n  \"param_count\": {},\n  \"states\": {},\n  \"threads\": {},\n  \"reference_present\": {},\n  \"legal_slot_max_abs_diff\": {:.6},\n  \"argmax_agreement\": {:.4},\n  \"stem_max_abs_diff\": {:.6},\n  \"block1_max_abs_diff\": {:.6},\n  \"phi_max_abs_diff\": {:.6},\n  \"batch1_p50_ms\": {:.3},\n  \"batch1_p95_ms\": {:.3},\n  \"throughput_states_per_second\": {:.2},\n  \"encode_ms_per_state\": {:.3}\n}}",
+        "{{\n  \"param_count\": {},\n  \"states\": {},\n  \"threads\": {},\n  \"reference_present\": {},\n  \"legal_slot_max_abs_diff\": {:.6},\n  \"argmax_agreement\": {:.4},\n  \"stem_max_abs_diff\": {:.6},\n  \"resunit1_max_abs_diff\": {:.6},\n  \"gate1_max_abs_diff\": {:.6},\n  \"ca1_max_abs_diff\": {:.6},\n  \"block1_max_abs_diff\": {:.6},\n  \"phi_max_abs_diff\": {:.6},\n  \"batch1_p50_ms\": {:.3},\n  \"batch1_p95_ms\": {:.3},\n  \"throughput_states_per_second\": {:.2},\n  \"encode_ms_per_state\": {:.3}\n}}",
         report.param_count,
         report.states,
         report.threads,
@@ -562,6 +616,9 @@ pub fn check_report_to_json(report: &CheckReport) -> String {
         report.legal_slot_max_abs_diff,
         report.argmax_agreement,
         report.stem_max_abs_diff,
+        report.resunit1_max_abs_diff,
+        report.gate1_max_abs_diff,
+        report.ca1_max_abs_diff,
         report.block1_max_abs_diff,
         report.phi_max_abs_diff,
         report.batch1_p50_ms,
