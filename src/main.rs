@@ -4,6 +4,7 @@ mod ckpt;
 mod cpu_probe;
 mod hf_fetch;
 mod riichi_bench;
+mod mortal_net;
 mod sha256;
 mod train_bench;
 
@@ -104,6 +105,46 @@ fn run() -> Result<(), String> {
             let report = train_bench::run_train_bench(shape, batch, steps, latency_samples)
                 .map_err(|e| format!("train bench failed: {:#}", e))?;
             println!("{}", train_bench::report_to_json(&report));
+            Ok(())
+        }
+        "mortal-gen-states" => {
+            let count = args
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(64);
+            let out = args
+                .next()
+                .ok_or_else(|| "usage: mortal-gen-states <count> <out.bin>".to_string())?;
+            let bytes = mortal_net::write_states(std::path::Path::new(&out), count, 0x5eed_1234_abcd_9876)
+                .map_err(|e| format!("gen states failed: {:#}", e))?;
+            println!("{}", mortal_net::describe_states(std::path::Path::new(&out))
+                .map_err(|e| format!("describe states failed: {:#}", e))?);
+            eprintln!("wrote {} bytes to {}", bytes, out);
+            Ok(())
+        }
+        "mortal-check" => {
+            let states_path = args
+                .next()
+                .ok_or_else(|| "usage: mortal-check <states.bin> <weights.safetensors> [torch_q.f32] [latency_samples]".to_string())?;
+            let weights_path = args
+                .next()
+                .ok_or_else(|| "usage: mortal-check <states.bin> <weights.safetensors> [torch_q.f32] [latency_samples]".to_string())?;
+            let reference = args.next();
+            let latency_samples = args
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(100);
+            let states = mortal_net::StateSet::read(std::path::Path::new(&states_path))
+                .map_err(|e| format!("read states failed: {:#}", e))?;
+            let reference_path = reference.as_ref().map(|value| std::path::PathBuf::from(value));
+            let report = mortal_net::run_check(
+                &states,
+                std::path::Path::new(&weights_path),
+                reference_path.as_deref(),
+                latency_samples,
+            )
+            .map_err(|e| format!("mortal check failed: {:#}", e))?;
+            println!("{}", mortal_net::check_report_to_json(&report));
             Ok(())
         }
         "fetch-check" => {

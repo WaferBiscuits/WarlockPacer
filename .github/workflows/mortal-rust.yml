@@ -1,0 +1,99 @@
+name: mortal-rust
+
+on:
+  workflow_dispatch:
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/vendor-libriichi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - run: mkdir -p out && uname -a > out/uname.txt && lscpu > out/lscpu.txt && free -m > out/mem.txt
+      - run: cargo build --release --target x86_64-unknown-linux-gnu
+      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out/hardware_info.json
+      - name: Generate comparison states
+        run: |
+          set -euo pipefail
+          ./target/x86_64-unknown-linux-gnu/release/jong4c mortal-gen-states 64 out/states.bin
+      - name: Install torch cpu
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --disable-pip-version-check --upgrade pip
+          python3 -m pip install --quiet --disable-pip-version-check torch safetensors numpy \
+            --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+      - name: Prepare libriichi stub
+        run: |
+          set -euo pipefail
+          STUB="$RUNNER_TEMP/pystub"
+          mkdir -p "$STUB/libriichi"
+          : > "$STUB/libriichi/__init__.py"
+          printf '%s\n' \
+            'ACTION_SPACE = 46' \
+            'GRP_SIZE = 7' \
+            'MAX_VERSION = 4' \
+            'def obs_shape(version):' \
+            '    return {1: (938, 34), 2: (942, 34), 3: (934, 34), 4: (1012, 34)}[version]' \
+            'def oracle_obs_shape(version):' \
+            '    return {1: (211, 34), 2: (217, 34), 3: (217, 34), 4: (217, 34)}[version]' \
+            > "$STUB/libriichi/consts.py"
+          echo "PYTHONPATH=$STUB:third_party/Mortal/mortal" >> "$GITHUB_ENV"
+          echo "MODEL_DIR=third_party/Mortal/mortal" >> "$GITHUB_ENV"
+      - name: Fetch Mortal 582500 checkpoint
+        run: |
+          set -euo pipefail
+          URL="https://huggingface.co/Yuchen1457/mortal-582500/resolve/7386c9f5c751a3ea75efea99737cef5a5ef950f1/mortal_582500.pth"
+          curl -sSL --retry 4 --retry-delay 2 "$URL" -o "$RUNNER_TEMP/mortal_582500.pth"
+          echo "738e0d6e3c0ce9671629554ad39abd147d2ffbac676e80b194c83f2acc0fea20  $RUNNER_TEMP/mortal_582500.pth" > "$RUNNER_TEMP/expected.sha256"
+          sha256sum -c "$RUNNER_TEMP/expected.sha256"
+      - name: Torch reference and safetensors export
+        run: |
+          set -euo pipefail
+          python3 scripts/mortal_export.py \
+            "$RUNNER_TEMP/mortal_582500.pth" \
+            out/states.bin \
+            out/torch_q.f32 \
+            "$RUNNER_TEMP/mortal_582500.safetensors" \
+            out/torch_report.json
+      - name: Candle check single thread
+        run: |
+          set -euo pipefail
+          RAYON_NUM_THREADS=1 ./target/x86_64-unknown-linux-gnu/release/jong4c mortal-check \
+            out/states.bin "$RUNNER_TEMP/mortal_582500.safetensors" out/torch_q.f32 60 > out/candle_check_1t.json
+      - name: Candle check four threads
+        run: |
+          set -euo pipefail
+          RAYON_NUM_THREADS=4 ./target/x86_64-unknown-linux-gnu/release/jong4c mortal-check \
+            out/states.bin "$RUNNER_TEMP/mortal_582500.safetensors" out/torch_q.f32 60 > out/candle_check_4t.json
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### mortal rust compare"
+            echo '```'
+            cat out/uname.txt out/lscpu.txt 2>/dev/null | head -n 20
+            echo '```'
+            for file in out/torch_report.json out/candle_check_1t.json out/candle_check_4t.json; do
+              if [ -f "$file" ]; then
+                echo "#### $file"
+                echo '```json'
+                cat "$file"
+                echo '```'
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mortal-rust-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/*.json
+            out/*.txt
+          retention-days: 90

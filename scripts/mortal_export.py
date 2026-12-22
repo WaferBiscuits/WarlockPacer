@@ -1,0 +1,144 @@
+import json
+import os
+import statistics
+import struct
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+
+def percentile(values, p):
+    if not values:
+        return 0.0
+    index = round((len(values) - 1) * p)
+    return values[min(max(index, 0), len(values) - 1)]
+
+
+def read_states(path):
+    with open(path, "rb") as handle:
+        magic = handle.read(8)
+        if magic != b"J4CSTAT1":
+            raise ValueError(f"unexpected state magic: {magic!r}")
+        count, planes, tiles, slots = struct.unpack("<IIII", handle.read(16))
+        plane_bytes = count * planes * tiles * 4
+        mask_bytes = count * slots * 4
+        plane_values = np.frombuffer(handle.read(plane_bytes), dtype="<f4")
+        mask_values = np.frombuffer(handle.read(mask_bytes), dtype="<f4")
+    obs = plane_values.reshape(count, planes, tiles).astype(np.float32).copy()
+    mask = mask_values.reshape(count, slots).astype(np.float32).copy()
+    return obs, mask
+
+
+def main():
+    checkpoint = sys.argv[1]
+    states_path = sys.argv[2]
+    reference_out = sys.argv[3]
+    safetensors_out = sys.argv[4]
+    report_out = sys.argv[5]
+
+    model_dir = os.environ.get("MODEL_DIR")
+    if model_dir:
+        sys.path.insert(0, model_dir)
+    from model import Brain, DQN
+
+    manifest = torch.load(checkpoint, weights_only=True, map_location="cpu")
+    mortal_sd = manifest["mortal"]
+    dqn_sd = manifest["current_dqn"]
+
+    conv_weights = {
+        key: value
+        for key, value in mortal_sd.items()
+        if value.ndim == 3 and int(value.shape[2]) == 3
+    }
+    obs, mask = read_states(states_path)
+    planes = int(obs.shape[1])
+
+    stem_key = next(
+        key for key, value in conv_weights.items() if int(value.shape[1]) == planes
+    )
+    conv_channels = int(conv_weights[stem_key].shape[0])
+    num_blocks = sum(1 for key in mortal_sd if key.endswith(".res_unit.0.weight"))
+
+    brain = Brain(
+        conv_channels=conv_channels, num_blocks=num_blocks, is_oracle=False, version=4
+    ).eval()
+    dqn = DQN(version=4).eval()
+    brain.load_state_dict(mortal_sd, strict=True)
+    dqn.load_state_dict(dqn_sd, strict=True)
+
+    parameter_count = sum(p.numel() for p in brain.parameters()) + sum(
+        p.numel() for p in dqn.parameters()
+    )
+
+    obs_tensor = torch.from_numpy(obs)
+    mask_tensor = torch.from_numpy(mask).bool()
+
+    sweep = []
+    with torch.inference_mode():
+        for thread_count in (1, 2, 4):
+            torch.set_num_threads(thread_count)
+            phi = brain(obs_tensor)
+            q = dqn(phi, mask_tensor)
+            latencies = []
+            for _ in range(10):
+                torch.set_num_threads(thread_count)
+                for _ in range(2):
+                    single_obs = obs_tensor[:1]
+                    single_mask = mask_tensor[:1]
+                    _ = dqn(brain(single_obs), single_mask)
+            for _ in range(60):
+                single_obs = obs_tensor[:1]
+                single_mask = mask_tensor[:1]
+                started = time.perf_counter()
+                _ = dqn(brain(single_obs), single_mask)
+                latencies.append((time.perf_counter() - started) * 1000.0)
+            latencies.sort()
+            rounds = 3
+            started = time.perf_counter()
+            for _ in range(rounds):
+                _ = dqn(brain(obs_tensor), mask_tensor)
+            elapsed = time.perf_counter() - started
+            sweep.append(
+                {
+                    "threads": thread_count,
+                    "batch1_p50_ms": percentile(latencies, 0.50),
+                    "batch1_p95_ms": percentile(latencies, 0.95),
+                    "states_per_second": obs.shape[0] * rounds / elapsed,
+                }
+            )
+
+        phi = brain(obs_tensor)
+        q = dqn(phi, mask_tensor)
+
+    legal = mask_tensor
+    q_legal = q.masked_fill(~legal, 0.0)
+    reference = q_legal.to(torch.float32).contiguous().numpy()
+    reference.tofile(reference_out)
+    argmax_reference = q.argmax(-1).to(torch.int64).numpy()
+
+    merged = {f"mortal.{key}": value.contiguous() for key, value in mortal_sd.items()}
+    merged.update({f"dqn.{key}": value.contiguous() for key, value in dqn_sd.items()})
+    from safetensors.torch import save_file
+
+    save_file(merged, safetensors_out, metadata={"format": "mortal-582500-v4"})
+
+    report = {
+        "backend": "torch",
+        "torch_version": torch.__version__,
+        "parameter_count": parameter_count,
+        "conv_channels": conv_channels,
+        "num_blocks": num_blocks,
+        "states": int(obs.shape[0]),
+        "sweep": sweep,
+        "argmax_digest": int(argmax_reference.sum()),
+        "legal_slot_sum": float(reference.sum()),
+    }
+    Path(report_out).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
