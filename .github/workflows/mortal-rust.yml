@@ -2,6 +2,16 @@ name: mortal-rust
 
 on:
   workflow_dispatch:
+    inputs:
+      only_isa:
+        description: "any | avx2 (skip when avx512f present) | avx512 (skip when absent)"
+        required: false
+        default: "any"
+        type: choice
+        options:
+          - any
+          - avx2
+          - avx512
 
 jobs:
   compare:
@@ -18,18 +28,48 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: mkdir -p out && uname -a > out/uname.txt && lscpu > out/lscpu.txt && free -m > out/mem.txt
       - run: cargo build --release --target x86_64-unknown-linux-gnu
-      - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out/hardware_info.json
+      - name: Probe
+        id: probe
+        run: |
+          set -euo pipefail
+          ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out/hardware_info.json
+          python3 - <<'PY'
+          import json, os
+          data = json.load(open("out/hardware_info.json"))
+          flags = set(data.get("flags", []))
+          has_avx512 = "avx512f" in flags
+          want = os.environ.get("ONLY_ISA", "any")
+          match = True
+          if want == "avx2":
+              match = not has_avx512
+          elif want == "avx512":
+              match = has_avx512
+          print(f"model={data.get('model')} avx512={has_avx512} want={want} match={match}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as handle:
+              handle.write(f"match={'true' if match else 'false'}\n")
+              handle.write(f"avx512={'true' if has_avx512 else 'false'}\n")
+          PY
+        env:
+          ONLY_ISA: ${{ inputs.only_isa }}
+      - name: Skip notice
+        if: steps.probe.outputs.match != 'true'
+        run: |
+          echo "machine does not match required ISA; skipping sweep" >> "$GITHUB_STEP_SUMMARY"
+          echo "requested=${{ inputs.only_isa }} avx512=${{ steps.probe.outputs.avx512 }}" >> "$GITHUB_STEP_SUMMARY"
       - name: Dump real obs_v4 states
+        if: steps.probe.outputs.match == 'true'
         run: |
           set -euo pipefail
           ./target/x86_64-unknown-linux-gnu/release/jong4c riichi-dump 4 1 0xd5dfaa4cef265cd7 4 256 out/states.bin
       - name: Install torch cpu
+        if: steps.probe.outputs.match == 'true'
         run: |
           set -euo pipefail
           python3 -m pip install --quiet --disable-pip-version-check --upgrade pip
           python3 -m pip install --quiet --disable-pip-version-check torch safetensors numpy \
             --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
       - name: Prepare libriichi stub
+        if: steps.probe.outputs.match == 'true'
         run: |
           set -euo pipefail
           STUB="$RUNNER_TEMP/pystub"
@@ -47,6 +87,7 @@ jobs:
           echo "PYTHONPATH=$STUB:third_party/Mortal/mortal" >> "$GITHUB_ENV"
           echo "MODEL_DIR=third_party/Mortal/mortal" >> "$GITHUB_ENV"
       - name: Fetch Mortal 582500 checkpoint
+        if: steps.probe.outputs.match == 'true'
         run: |
           set -euo pipefail
           URL="https://huggingface.co/Yuchen1457/mortal-582500/resolve/7386c9f5c751a3ea75efea99737cef5a5ef950f1/mortal_582500.pth"
@@ -54,6 +95,7 @@ jobs:
           echo "738e0d6e3c0ce9671629554ad39abd147d2ffbac676e80b194c83f2acc0fea20  $RUNNER_TEMP/mortal_582500.pth" > "$RUNNER_TEMP/expected.sha256"
           sha256sum -c "$RUNNER_TEMP/expected.sha256"
       - name: Torch reference and safetensors export
+        if: steps.probe.outputs.match == 'true'
         run: |
           set -euo pipefail
           python3 scripts/mortal_export.py \
@@ -62,24 +104,39 @@ jobs:
             out \
             "$RUNNER_TEMP/mortal_582500.safetensors" \
             out/torch_report.json
-      - name: Back to back backend sweep
+      - name: Back to back thread sweep
+        if: steps.probe.outputs.match == 'true'
         run: |
           set -euo pipefail
           BIN=./target/x86_64-unknown-linux-gnu/release/jong4c
-          for backend in candle fast; do
-            for threads in 1 2 3 4; do
-              echo "::group::${backend} ${threads}t"
-              RAYON_NUM_THREADS="$threads" "$BIN" mortal-check \
-                out/states.bin \
-                "$RUNNER_TEMP/mortal_582500.safetensors" \
-                out \
-                "$backend" \
-                60 \
-                > "out/${backend}_check_${threads}t.json"
-              cat "out/${backend}_check_${threads}t.json"
-              echo "::endgroup::"
+          WEIGHTS="$RUNNER_TEMP/mortal_582500.safetensors"
+          run_case() {
+            local backend="$1"
+            local threads="$2"
+            local simd="$3"
+            local label="$4"
+            echo "::group::${label}"
+            JONG4C_SIMD="$simd" RAYON_NUM_THREADS="$threads" "$BIN" mortal-check \
+              out/states.bin "$WEIGHTS" out "$backend" 60 > "out/${label}.json"
+            cat "out/${label}.json"
+            echo "::endgroup::"
+          }
+          for threads in 1 2 3 4; do
+            run_case candle "$threads" "" "candle_check_${threads}t"
+          done
+          for threads in 1 2 3 4; do
+            run_case fast "$threads" "" "fast_check_${threads}t"
+          done
+          for simd in scalar avx2; do
+            for threads in 1 4; do
+              run_case fast "$threads" "$simd" "fast_${simd}_check_${threads}t"
             done
           done
+          if [ "${{ steps.probe.outputs.avx512 }}" = "true" ]; then
+            for threads in 1 4; do
+              run_case fast "$threads" avx512 "fast_avx512_check_${threads}t"
+            done
+          fi
       - name: Summary
         if: always()
         run: |

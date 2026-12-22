@@ -40,21 +40,34 @@ def main():
     lines.append("")
     lines.append("#### throughput and latency by thread count")
     lines.append("")
-    lines.append("| backend | threads | batch=1 p50 ms | batch=256 states/s | legal dQ max | argmax |")
-    lines.append("|---|---:|---:|---:|---:|---:|")
+    lines.append("| backend | isa | threads | batch=1 p50 ms | batch=256 states/s | legal dQ max | argmax |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|")
     for entry in torch_report.get("sweep", []):
         lines.append(
-            f"| torch | {entry['threads']} | {entry['batch1_p50_ms']:.3f} | "
+            f"| torch | oneDNN | {entry['threads']} | {entry['batch1_p50_ms']:.3f} | "
             f"{entry['states_per_second']:.1f} | reference | reference |"
         )
     for backend in ("candle", "fast"):
         for threads in THREADS:
             report = load(out_dir / f"{backend}_check_{threads}t.json")
             if not report:
-                lines.append(f"| {backend} | {threads} | missing | missing | missing | missing |")
+                lines.append(f"| {backend} | - | {threads} | missing | missing | missing | missing |")
                 continue
             lines.append(
-                f"| {backend} | {threads} | {report['batch1_p50_ms']:.3f} | "
+                f"| {backend} | {report.get('simd', '-')} | {threads} | "
+                f"{report['batch1_p50_ms']:.3f} | "
+                f"{report['throughput_states_per_second']:.1f} | "
+                f"{report['legal_slot_max_abs_diff']:.2e} | "
+                f"{report['argmax_agreement']:.4f} |"
+            )
+    for simd in ("scalar", "avx2", "avx512"):
+        for threads in (1, 4):
+            report = load(out_dir / f"fast_{simd}_check_{threads}t.json")
+            if not report:
+                continue
+            lines.append(
+                f"| fast-forced | {report.get('simd', simd)} | {threads} | "
+                f"{report['batch1_p50_ms']:.3f} | "
                 f"{report['throughput_states_per_second']:.1f} | "
                 f"{report['legal_slot_max_abs_diff']:.2e} | "
                 f"{report['argmax_agreement']:.4f} |"

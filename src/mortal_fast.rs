@@ -60,27 +60,63 @@ enum Epilogue<'a> {
     BiasMish(&'a [f32]),
 }
 
-#[derive(Clone, Copy)]
-enum SimdLevel {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SimdLevel {
     Scalar,
     Avx2,
     Avx512,
 }
 
 impl SimdLevel {
-    fn detect() -> Self {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Scalar => "scalar",
+            Self::Avx2 => "avx2",
+            Self::Avx512 => "avx512",
+        }
+    }
+
+    pub fn highest_available() -> Self {
         #[cfg(target_arch = "x86_64")]
         {
             if std::arch::is_x86_feature_detected!("avx512f") {
                 return Self::Avx512;
             }
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
+            if supports_avx2() {
                 return Self::Avx2;
             }
         }
         Self::Scalar
+    }
+
+    pub fn selected() -> Self {
+        match std::env::var("JONG4C_SIMD").ok().as_deref() {
+            Some("scalar") => Self::Scalar,
+            Some("avx2") => Self::Avx2,
+            Some("avx512") => Self::Avx512,
+            _ => Self::highest_available(),
+        }
+    }
+
+    fn resolve(self) -> Self {
+        let highest = Self::highest_available();
+        match self {
+            Self::Scalar => Self::Scalar,
+            Self::Avx512 if highest == Self::Avx512 => Self::Avx512,
+            Self::Avx2 if highest != Self::Scalar => Self::Avx2,
+            _ => highest,
+        }
+    }
+}
+
+fn supports_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
     }
 }
 
@@ -231,6 +267,10 @@ impl SampleScratch {
 
 impl MortalFast {
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_with_simd(path, SimdLevel::selected())
+    }
+
+    pub fn load_with_simd(path: &Path, level: SimdLevel) -> Result<Self> {
         let dev = Device::Cpu;
         let raw = safetensors::load(path, &dev)?;
         let mut map: HashMap<String, Tensor> = HashMap::with_capacity(raw.len());
@@ -295,7 +335,7 @@ impl MortalFast {
         let dqn_bias = gather(&map, "dqn.net.bias")?;
 
         Ok(Self {
-            simd: SimdLevel::detect(),
+            simd: level.resolve(),
             stem,
             blocks,
             tail_norm,
@@ -306,6 +346,10 @@ impl MortalFast {
             dqn,
             dqn_bias,
         })
+    }
+
+    pub fn simd_name(&self) -> &'static str {
+        self.simd.name()
     }
 
     fn transpose_sample(&self, obs_sample: &[f32], padded_out: &mut [f32]) {

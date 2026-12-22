@@ -431,6 +431,7 @@ pub struct CheckReport {
     pub param_count: usize,
     pub states: usize,
     pub threads: usize,
+    pub simd: String,
     pub reference_present: bool,
     pub legal_slot_max_abs_diff: f64,
     pub argmax_agreement: f64,
@@ -581,6 +582,7 @@ pub fn run_check_fast(
         param_count: 0,
         states: states.count,
         threads,
+        simd: net.simd_name().to_string(),
         reference_present,
         legal_slot_max_abs_diff: legal_slot_max,
         argmax_agreement: agreement,
@@ -767,6 +769,7 @@ pub fn run_check(
         param_count: net.param_count(),
         states: states.count,
         threads,
+        simd: "candle".to_string(),
         reference_present,
         legal_slot_max_abs_diff: legal_slot_max,
         argmax_agreement: agreement,
@@ -788,10 +791,11 @@ pub fn run_check(
 
 pub fn check_report_to_json(report: &CheckReport) -> String {
     format!(
-        "{{\n  \"param_count\": {},\n  \"states\": {},\n  \"threads\": {},\n  \"reference_present\": {},\n  \"legal_slot_max_abs_diff\": {:.6},\n  \"argmax_agreement\": {:.4},\n  \"stem_max_abs_diff\": {:.6},\n  \"resunit1_max_abs_diff\": {:.6},\n  \"mean1_max_abs_diff\": {:.6},\n  \"peak1_max_abs_diff\": {:.6},\n  \"gate1_max_abs_diff\": {:.6},\n  \"ca1_max_abs_diff\": {:.6},\n  \"block1_max_abs_diff\": {:.6},\n  \"phi_max_abs_diff\": {:.6},\n  \"conv_only_ms_per_state\": {:.3},\n  \"batch1_p50_ms\": {:.3},\n  \"batch1_p95_ms\": {:.3},\n  \"throughput_states_per_second\": {:.2},\n  \"encode_ms_per_state\": {:.3}\n}}",
+        "{{\n  \"param_count\": {},\n  \"states\": {},\n  \"threads\": {},\n  \"simd\": \"{}\",\n  \"reference_present\": {},\n  \"legal_slot_max_abs_diff\": {:.6},\n  \"argmax_agreement\": {:.4},\n  \"stem_max_abs_diff\": {:.6},\n  \"resunit1_max_abs_diff\": {:.6},\n  \"mean1_max_abs_diff\": {:.6},\n  \"peak1_max_abs_diff\": {:.6},\n  \"gate1_max_abs_diff\": {:.6},\n  \"ca1_max_abs_diff\": {:.6},\n  \"block1_max_abs_diff\": {:.6},\n  \"phi_max_abs_diff\": {:.6},\n  \"conv_only_ms_per_state\": {:.3},\n  \"batch1_p50_ms\": {:.3},\n  \"batch1_p95_ms\": {:.3},\n  \"throughput_states_per_second\": {:.2},\n  \"encode_ms_per_state\": {:.3}\n}}",
         report.param_count,
         report.states,
         report.threads,
+        report.simd,
         report.reference_present,
         report.legal_slot_max_abs_diff,
         report.argmax_agreement,
