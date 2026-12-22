@@ -1,0 +1,103 @@
+import json
+import os
+import statistics
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+def percentile(sorted_values, p):
+    if not sorted_values:
+        return 0.0
+    idx = round((len(sorted_values) - 1) * p)
+    return sorted_values[min(max(idx, 0), len(sorted_values) - 1)]
+
+def main():
+    checkpoint = sys.argv[1]
+    report_path = sys.argv[2]
+    safetensors_path = sys.argv[3]
+
+    model_dir = os.environ.get("MODEL_DIR")
+    if model_dir:
+        sys.path.insert(0, model_dir)
+    from model import Brain, DQN
+
+    state = torch.load(checkpoint, weights_only=True, map_location="cpu")
+    mortal_sd = state["mortal"]
+    dqn_sd = state["current_dqn"]
+
+    first_weight = mortal_sd["encoder.0.weight"]
+    conv_channels = int(first_weight.shape[0])
+    in_channels = int(first_weight.shape[1])
+    block_indices = sorted(
+        {
+            int(key.split(".")[1])
+            for key, value in mortal_sd.items()
+            if value.ndim == 3
+            and int(value.shape[0]) == conv_channels
+            and int(value.shape[1]) == conv_channels
+            and int(value.shape[2]) == 3
+        }
+    )
+    num_blocks = len(block_indices)
+
+    brain = Brain(
+        conv_channels=conv_channels, num_blocks=num_blocks, is_oracle=False, version=4
+    ).eval()
+    dqn = DQN(version=4).eval()
+    brain.load_state_dict(mortal_sd)
+    dqn.load_state_dict(dqn_sd)
+
+    parameter_count = sum(p.numel() for p in brain.parameters()) + sum(
+        p.numel() for p in dqn.parameters()
+    )
+
+    obs = torch.randn(1, in_channels, 34)
+    mask = torch.ones(1, 46, dtype=torch.bool)
+    latencies = []
+    with torch.inference_mode():
+        for _ in range(20):
+            phi = brain(obs)
+            _ = dqn(phi, mask)
+        for _ in range(200):
+            started = time.perf_counter()
+            phi = brain(obs)
+            _ = dqn(phi, mask)
+            latencies.append((time.perf_counter() - started) * 1000.0)
+
+        batch = 256
+        batch_obs = torch.randn(batch, in_channels, 34)
+        batch_mask = torch.ones(batch, 46, dtype=torch.bool)
+        rounds = 5
+        started = time.perf_counter()
+        for _ in range(rounds):
+            phi = brain(batch_obs)
+            _ = dqn(phi, batch_mask)
+        batch_elapsed = time.perf_counter() - started
+        states_per_second = (batch * rounds) / batch_elapsed
+
+    latencies.sort()
+    report = {
+        "checkpoint": Path(checkpoint).name,
+        "in_channels": in_channels,
+        "conv_channels": conv_channels,
+        "num_blocks": num_blocks,
+        "parameter_count": parameter_count,
+        "torch_version": torch.__version__,
+        "threads": torch.get_num_threads(),
+        "batch1_p50_ms": percentile(latencies, 0.50),
+        "batch1_p95_ms": percentile(latencies, 0.95),
+        "batch1_mean_ms": statistics.fmean(latencies),
+        "batch256_states_per_second": states_per_second,
+    }
+    Path(report_path).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    print(json.dumps(report, indent=2))
+
+    from safetensors.torch import save_file
+    merged = {f"mortal.{k}": v.contiguous() for k, v in mortal_sd.items()}
+    merged.update({f"dqn.{k}": v.contiguous() for k, v in dqn_sd.items()})
+    save_file(merged, safetensors_path, metadata={"format": "mortal-582500-v4"})
+
+if __name__ == "__main__":
+    main()
