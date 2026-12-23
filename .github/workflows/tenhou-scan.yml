@@ -19,6 +19,14 @@ on:
         description: "optional exact byte size check; empty = skip"
         required: false
         default: ""
+      mode:
+        description: "scan = replay validation, count = trainable states per checkpoint"
+        required: false
+        default: "scan"
+      stride:
+        description: "hanchan stride for count mode"
+        required: false
+        default: "1000"
 
 jobs:
   scan:
@@ -57,15 +65,27 @@ jobs:
               exit 1
             fi
           fi
-          /usr/bin/time -v ./target/x86_64-unknown-linux-gnu/release/jong4c tenhou-scan \
-            "$RUNNER_TEMP/shard.parquet" \
-            "${{ inputs.limit_hanchan }}" \
-            "${{ inputs.replay }}" \
-            out/d0_index.txt \
-            > out/tenhou_scan.json 2> out/scan_time.txt || {
-              tail -n 40 out/scan_time.txt >&2
-              exit 1
-            }
+          BIN=./target/x86_64-unknown-linux-gnu/release/jong4c
+          if [ "${{ inputs.mode }}" = "count" ]; then
+            /usr/bin/time -v "$BIN" tenhou-count \
+              "$RUNNER_TEMP/shard.parquet" \
+              "${{ inputs.stride }}" \
+              "${{ inputs.limit_hanchan }}" \
+              > out/tenhou_scan.json 2> out/scan_time.txt || {
+                tail -n 40 out/scan_time.txt >&2
+                exit 1
+              }
+          else
+            /usr/bin/time -v "$BIN" tenhou-scan \
+              "$RUNNER_TEMP/shard.parquet" \
+              "${{ inputs.limit_hanchan }}" \
+              "${{ inputs.replay }}" \
+              out/d0_index.txt \
+              > out/tenhou_scan.json 2> out/scan_time.txt || {
+                tail -n 40 out/scan_time.txt >&2
+                exit 1
+              }
+          fi
           cat out/tenhou_scan.json
       - name: Summary
         if: always()
