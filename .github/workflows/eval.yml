@@ -6,10 +6,29 @@ on:
       run_id:
         description: evaluation id
         required: true
-      shards:
-        description: number of seed shards
+      challenger:
+        description: "challenger weights: mortal or URL"
+        required: true
+      champion:
+        description: "champion weights: mortal or URL"
         required: false
-        default: "4"
+        default: "mortal"
+      mode:
+        description: "student or mortal"
+        required: false
+        default: "student"
+      sets_per_shard:
+        description: "4-game duplicate sets per shard"
+        required: false
+        default: "64"
+      seed_base:
+        description: "starting seed nonce for shard 0"
+        required: false
+        default: "1"
+      key:
+        description: "seed key (hex ok)"
+        required: false
+        default: "d5dfaa4cef265cd7"
 
 permissions:
   contents: read
@@ -36,14 +55,79 @@ jobs:
       - run: mkdir -p out && uname -a > out/uname.txt && lscpu > out/lscpu.txt && free -m > out/mem.txt && df -h > out/disk.txt
       - run: cargo build --release --target x86_64-unknown-linux-gnu
       - run: ./target/x86_64-unknown-linux-gnu/release/jong4c probe > out/hardware_info.json
-      - run: |
-          echo "### hardware (eval ${{ inputs.run_id }} shard ${{ matrix.shard }}/${{ inputs.shards }})" >> "$GITHUB_STEP_SUMMARY"
-          echo '```json' >> "$GITHUB_STEP_SUMMARY"
-          cat out/hardware_info.json >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Fetch teacher weights
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --disable-pip-version-check torch safetensors numpy \
+            --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+          URL="https://huggingface.co/Yuchen1457/mortal-582500/resolve/7386c9f5c751a3ea75efea99737cef5a5ef950f1/mortal_582500.pth"
+          curl -sSL --retry 4 --retry-delay 2 "$URL" -o "$RUNNER_TEMP/mortal_582500.pth"
+          echo "738e0d6e3c0ce9671629554ad39abd147d2ffbac676e80b194c83f2acc0fea20  $RUNNER_TEMP/mortal_582500.pth" > "$RUNNER_TEMP/expected.sha256"
+          sha256sum -c "$RUNNER_TEMP/expected.sha256"
+          python3 scripts/export_safetensors.py \
+            "$RUNNER_TEMP/mortal_582500.pth" \
+            "$RUNNER_TEMP/mortal_582500.safetensors"
+      - name: Resolve weights
+        env:
+          CHALLENGER: ${{ inputs.challenger }}
+          CHAMPION: ${{ inputs.champion }}
+        run: |
+          set -euo pipefail
+          resolve() {
+            local spec="$1" slot="$2"
+            if [ "$spec" = "mortal" ]; then
+              echo "$RUNNER_TEMP/mortal_582500.safetensors"
+            else
+              curl -sSL --retry 5 --retry-delay 3 -o "$RUNNER_TEMP/${slot}.safetensors" "$spec"
+              echo "$RUNNER_TEMP/${slot}.safetensors"
+            fi
+          }
+          CH=$(resolve "$CHALLENGER" challenger)
+          CP=$(resolve "$CHAMPION" champion)
+          echo "CHALLENGER_PATH=$CH" >> "$GITHUB_ENV"
+          echo "CHAMPION_PATH=$CP" >> "$GITHUB_ENV"
+      - name: Run shard evaluation
+        env:
+          SETS: ${{ inputs.sets_per_shard }}
+          SEED_BASE: ${{ inputs.seed_base }}
+          SHARD: ${{ matrix.shard }}
+          KEY: ${{ inputs.key }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          SEED="$(( SEED_BASE + SHARD * SETS ))"
+          BIN=./target/x86_64-unknown-linux-gnu/release/jong4c
+          if [ "$MODE" = "student" ]; then
+            RAYON_NUM_THREADS=4 timeout --signal=TERM --kill-after=60 "5400s" \
+              "$BIN" arena-student "$CHALLENGER_PATH" "$CHAMPION_PATH" "$SETS" "$SEED" "$KEY" \
+              > out/arena_report.json 2> out/arena_time.txt || {
+                tail -n 40 out/arena_time.txt >&2
+                exit 1
+              }
+          else
+            RAYON_NUM_THREADS=4 timeout --signal=TERM --kill-after=60 "5400s" \
+              "$BIN" arena "$CHALLENGER_PATH" "$CHAMPION_PATH" "$SETS" "$SEED" "$KEY" \
+              > out/arena_report.json 2> out/arena_time.txt || {
+                tail -n 40 out/arena_time.txt >&2
+                exit 1
+              }
+          fi
+          cat out/arena_report.json
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### eval ${{ inputs.run_id }} shard ${{ matrix.shard }}"
+            echo '```json'
+            cat out/arena_report.json 2>/dev/null || true
+            echo '```'
+            echo '```json'
+            cat out/hardware_info.json 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hw-eval-${{ inputs.run_id }}-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: eval-${{ inputs.run_id }}-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: out/
           retention-days: 90

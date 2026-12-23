@@ -24,7 +24,7 @@ on:
         required: false
         default: "0.0003"
       labels_url:
-        description: optional teacher label URL (empty = pure BC)
+        description: optional comma-separated teacher label URLs (empty = pure BC)
         required: false
         default: ""
       distill:
@@ -89,8 +89,23 @@ jobs:
           LABELS_URL: ${{ inputs.labels_url }}
         run: |
           set -euo pipefail
-          curl -sSL --retry 5 --retry-delay 3 -o "$RUNNER_TEMP/labels.bin" "$LABELS_URL"
-          ls -l "$RUNNER_TEMP/labels.bin" >> out/disk.txt
+          IFS=',' read -ra URLS <<< "$LABELS_URL"
+          PATHS=""
+          idx=0
+          for url in "${URLS[@]}"; do
+            trimmed="$(echo "$url" | xargs)"
+            if [ -z "$trimmed" ]; then continue; fi
+            dest="$RUNNER_TEMP/labels_${idx}.bin"
+            curl -sSL --retry 5 --retry-delay 3 -o "$dest" "$trimmed"
+            ls -l "$dest" >> out/disk.txt
+            if [ -z "$PATHS" ]; then
+              PATHS="$dest"
+            else
+              PATHS="${PATHS},${dest}"
+            fi
+            idx=$((idx + 1))
+          done
+          echo "LABELS_PATHS=$PATHS" >> "$GITHUB_ENV"
       - name: Fetch optional checkpoint
         if: inputs.resume_url != ''
         env:
@@ -112,7 +127,7 @@ jobs:
           set -euo pipefail
           budget="$(( WALL_MINUTES * 60 ))"
           labels="-"
-          if [ -n "$LABELS_URL" ]; then labels="$RUNNER_TEMP/labels.bin"; fi
+          if [ -n "${LABELS_PATHS:-}" ]; then labels="$LABELS_PATHS"; fi
           resume="-"
           if [ -n "$RESUME_URL" ]; then resume="$RUNNER_TEMP/resume/ckpt.safetensors"; fi
           inner="$(( budget - 90 ))"

@@ -78,12 +78,47 @@ pub struct TeacherLabel {
 }
 
 pub struct LabelCursor {
+    files: Vec<PathBuf>,
+    file_index: usize,
     data: Vec<u8>,
     index: usize,
+    total_records: usize,
 }
 
 impl LabelCursor {
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open_many(paths: Vec<PathBuf>) -> Result<Self> {
+        ensure!(!paths.is_empty(), "no label files provided");
+        let mut total_records = 0usize;
+        for path in &paths {
+            let meta = std::fs::metadata(path)
+                .with_context(|| format!("stat {}", path.display()))?;
+            let len = meta.len() as usize;
+            ensure!(len >= 24, "label file header is truncated: {}", path.display());
+            ensure!(
+                (len - 24) % LABEL_RECORD_BYTES == 0,
+                "label file body is not a multiple of the record size: {}",
+                path.display()
+            );
+            total_records += (len - 24) / LABEL_RECORD_BYTES;
+        }
+        let mut cursor = Self {
+            files: paths,
+            file_index: 0,
+            data: Vec::new(),
+            index: 24,
+            total_records,
+        };
+        cursor.load_current()?;
+        Ok(cursor)
+    }
+
+    fn load_current(&mut self) -> Result<()> {
+        if self.file_index >= self.files.len() {
+            self.data.clear();
+            self.index = 24;
+            return Ok(());
+        }
+        let path = &self.files[self.file_index];
         let mut bytes = Vec::new();
         File::open(path)
             .with_context(|| format!("open {}", path.display()))?
@@ -99,27 +134,44 @@ impl LabelCursor {
             (bytes.len() - 24) % LABEL_RECORD_BYTES == 0,
             "label file body is not a multiple of the record size"
         );
-        Ok(Self {
-            data: bytes,
-            index: 24,
-        })
+        self.data = bytes;
+        self.index = 24;
+        Ok(())
+    }
+
+    fn advance_file_if_needed(&mut self) -> Result<()> {
+        while self.index + LABEL_RECORD_BYTES > self.data.len()
+            && self.file_index + 1 < self.files.len()
+        {
+            self.file_index += 1;
+            self.load_current()?;
+        }
+        Ok(())
     }
 
     pub fn records(&self) -> usize {
-        (self.data.len() - 24) / LABEL_RECORD_BYTES
+        self.total_records
     }
 
-    fn rewind(&mut self) {
-        self.index = 24;
+    fn rewind(&mut self) -> Result<()> {
+        self.file_index = 0;
+        self.load_current()
     }
 
-    fn peek_ordinal(&self) -> Option<u32> {
+    fn peek_ordinal(&mut self) -> Result<Option<u32>> {
+        self.advance_file_if_needed()?;
         if self.index + LABEL_RECORD_BYTES > self.data.len() {
-            return None;
+            return Ok(None);
         }
-        Some(u32::from_le_bytes(
-            self.data[self.index..self.index + 4].try_into().ok()?,
-        ))
+        Ok(Some(u32::from_le_bytes(
+            self.data[self.index..self.index + 4].try_into()?,
+        )))
+    }
+
+    fn skip(&mut self) {
+        if self.index + LABEL_RECORD_BYTES <= self.data.len() {
+            self.index += LABEL_RECORD_BYTES;
+        }
     }
 
     fn take(&mut self) -> Option<TeacherLabel> {
@@ -208,10 +260,11 @@ pub struct SampleStream {
 }
 
 impl SampleStream {
-    pub fn open(shard: &Path, labels: Option<PathBuf>) -> Result<Self> {
-        let labels = match labels {
-            Some(path) => Some(LabelCursor::open(&path)?),
-            None => None,
+    pub fn open(shard: &Path, labels: Vec<PathBuf>) -> Result<Self> {
+        let labels = if labels.is_empty() {
+            None
+        } else {
+            Some(LabelCursor::open_many(labels)?)
         };
         let mut stream = Self {
             reader: None,
@@ -256,7 +309,7 @@ impl SampleStream {
         self.ordinal = 0;
         self.next_ordinal = 0;
         if let Some(labels) = self.labels.as_mut() {
-            labels.rewind();
+            labels.rewind()?;
         }
         self.open_shard(shard)
     }
@@ -378,10 +431,16 @@ impl SampleStream {
         let Some(labels) = self.labels.as_mut() else {
             return Ok(None);
         };
-        match labels.peek_ordinal() {
-            Some(ordinal) if ordinal == expected => Ok(labels.take()),
-            _ => Ok(None),
+        while let Some(ordinal) = labels.peek_ordinal()? {
+            if ordinal < expected {
+                labels.skip();
+            } else if ordinal == expected {
+                return Ok(labels.take());
+            } else {
+                return Ok(None);
+            }
         }
+        Ok(None)
     }
 
     pub fn fill(
@@ -532,7 +591,7 @@ impl Schedule {
 
 pub struct TrainOptions {
     pub shard: PathBuf,
-    pub labels: Option<PathBuf>,
+    pub labels: Vec<PathBuf>,
     pub out_dir: PathBuf,
     pub batch: usize,
     pub steps: usize,
@@ -703,7 +762,7 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
     let mut last_ce = 0.0f64;
     let mut last_kl = 0.0f64;
     let mut checkpoint_path = String::new();
-    let use_teacher = options.distill_weight > 0.0 && options.labels.is_some();
+    let use_teacher = options.distill_weight > 0.0 && !options.labels.is_empty();
     let deadline = if options.wall_seconds == 0 {
         None
     } else {

@@ -181,7 +181,17 @@ fn run() -> Result<(), String> {
             let batch = args.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(256);
             let steps = args.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(200);
             let lr = args.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(3e-4);
-            let labels = args.next().filter(|s| !s.is_empty() && s != "-").map(std::path::PathBuf::from);
+            let labels = args
+                .next()
+                .filter(|s| !s.is_empty() && s != "-")
+                .map(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             let distill = args.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
             let resume = args.next().filter(|s| !s.is_empty() && s != "-").map(std::path::PathBuf::from);
             let wall_minutes = args.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
