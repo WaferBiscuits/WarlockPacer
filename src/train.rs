@@ -554,6 +554,10 @@ pub struct TrainReport {
     pub param_count: usize,
     pub checkpoint: String,
     pub first_loss: f64,
+    pub last_ce: f64,
+    pub last_kl: f64,
+    pub mean_ce: f64,
+    pub mean_kl: f64,
     pub reached_end: bool,
     pub wall_budget_hit: bool,
     pub ordinal: u32,
@@ -570,6 +574,10 @@ impl TrainReport {
                 "  \"first_loss\": {:.4},\n",
                 "  \"final_loss\": {:.4},\n",
                 "  \"mean_loss\": {:.4},\n",
+                "  \"last_ce\": {:.4},\n",
+                "  \"last_kl\": {:.4},\n",
+                "  \"mean_ce\": {:.4},\n",
+                "  \"mean_kl\": {:.4},\n",
                 "  \"learning_rate\": {:.6},\n",
                 "  \"wall_seconds\": {:.3},\n",
                 "  \"states_per_second\": {:.2},\n",
@@ -586,6 +594,10 @@ impl TrainReport {
             self.first_loss,
             self.final_loss,
             self.mean_loss,
+            self.last_ce,
+            self.last_kl,
+            self.mean_ce,
+            self.mean_kl,
             self.learning_rate,
             self.wall_seconds,
             self.states_per_second,
@@ -682,6 +694,10 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
     let started = Instant::now();
     let mut loss_sum = 0.0f64;
     let mut loss_tail = 0.0f64;
+    let mut ce_sum = 0.0f64;
+    let mut kl_sum = 0.0f64;
+    let mut last_ce = 0.0f64;
+    let mut last_kl = 0.0f64;
     let mut checkpoint_path = String::new();
     let use_teacher = options.distill_weight > 0.0 && options.labels.is_some();
     let deadline = if options.wall_seconds == 0 {
@@ -716,11 +732,17 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
         let actions = Tensor::from_vec(batch.actions.clone(), count, &device)?;
         let logits = model.forward(&planes, &scalars, &device)?;
         let ce = masked_cross_entropy(&logits, &masks, &actions)?;
-        let loss = if use_teacher {
-            build_distillation_loss(&logits, &masks, &batch, count, options, &device, &ce)?
+        let ce_value = ce.to_scalar::<f32>()? as f64;
+        let (loss, kl_value) = if use_teacher {
+            let (combined, kl) = build_distillation_loss(&logits, &masks, &batch, count, options, &device, &ce)?;
+            (combined, kl)
         } else {
-            ce
+            (ce, 0.0)
         };
+        ce_sum += ce_value;
+        kl_sum += kl_value;
+        last_ce = ce_value;
+        last_kl = kl_value;
 
         let lr = schedule.lr(global_step);
         let gradient_store = loss.backward()?;
@@ -757,6 +779,18 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
     } else {
         loss_sum / report.steps as f64
     };
+    report.mean_ce = if report.steps == 0 {
+        0.0
+    } else {
+        ce_sum / report.steps as f64
+    };
+    report.mean_kl = if report.steps == 0 {
+        0.0
+    } else {
+        kl_sum / report.steps as f64
+    };
+    report.last_ce = last_ce;
+    report.last_kl = last_kl;
     report.final_loss = loss_tail;
     Ok(report)
 }
@@ -769,7 +803,7 @@ fn build_distillation_loss(
     options: &TrainOptions,
     device: &Device,
     ce: &Tensor,
-) -> Result<Tensor> {
+) -> Result<(Tensor, f64)> {
     let mut teacher_values = vec![0.0f32; count * OUR_SLOTS];
     let mut teacher_mask = vec![0.0f32; count * OUR_SLOTS];
     for (row, record) in batch.teacher.iter().enumerate() {
@@ -795,14 +829,16 @@ fn build_distillation_loss(
         }
     }
     if teacher_mask.iter().all(|value| *value == 0.0) {
-        return Ok(ce.clone());
+        return Ok((ce.clone(), 0.0));
     }
     let teacher = Tensor::from_vec(teacher_values, (count, OUR_SLOTS), device)?;
     let teacher_mask = Tensor::from_vec(teacher_mask, (count, OUR_SLOTS), device)?;
     let kl = distillation_loss(logits, masks, &teacher, &teacher_mask, options.temperature)?;
+    let kl_value = kl.to_scalar::<f32>()? as f64;
     let weight = options.distill_weight;
-    Ok((ce.affine(1.0 - weight, 0.0)?
-        + kl.affine(weight * options.temperature * options.temperature, 0.0)?)?)
+    let combined = (ce.affine(1.0 - weight, 0.0)?
+        + kl.affine(weight * options.temperature * options.temperature, 0.0)?)?;
+    Ok((combined, kl_value))
 }
 
 pub fn load_student(path: &Path) -> Result<ConvFormer> {
