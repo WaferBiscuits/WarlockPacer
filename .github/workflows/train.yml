@@ -115,11 +115,12 @@ jobs:
           if [ -n "$LABELS_URL" ]; then labels="$RUNNER_TEMP/labels.bin"; fi
           resume="-"
           if [ -n "$RESUME_URL" ]; then resume="$RUNNER_TEMP/resume/ckpt.safetensors"; fi
+          inner="$(( budget - 90 ))"
           timeout --signal=TERM --kill-after=60 "${budget}s" \
             ./target/x86_64-unknown-linux-gnu/release/jong4c train \
               "$RUNNER_TEMP/shard.parquet" \
               out/train \
-              "$BATCH" "$STEPS" "$LR" "$labels" "$DISTILL" "$resume" \
+              "$BATCH" "$STEPS" "$LR" "$labels" "$DISTILL" "$resume" "$(( inner / 60 ))" \
             > out/train_report.json 2> out/train_time.txt || {
               tail -n 40 out/train_time.txt >&2
               exit 1

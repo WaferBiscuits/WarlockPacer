@@ -540,6 +540,7 @@ pub struct TrainOptions {
     pub distill_weight: f64,
     pub temperature: f64,
     pub resume: Option<PathBuf>,
+    pub wall_seconds: u64,
 }
 
 pub struct TrainReport {
@@ -554,6 +555,7 @@ pub struct TrainReport {
     pub checkpoint: String,
     pub first_loss: f64,
     pub reached_end: bool,
+    pub wall_budget_hit: bool,
     pub ordinal: u32,
     pub label_records: usize,
 }
@@ -575,7 +577,8 @@ impl TrainReport {
                 "  \"ordinal\": {},\n",
                 "  \"label_records\": {},\n",
                 "  \"checkpoint\": \"{}\",\n",
-                "  \"reached_end\": {}\n",
+                "  \"reached_end\": {},\n",
+                "  \"wall_budget_hit\": {}\n",
                 "}}"
             ),
             self.steps,
@@ -590,7 +593,8 @@ impl TrainReport {
             self.ordinal,
             self.label_records,
             self.checkpoint,
-            self.reached_end
+            self.reached_end,
+            self.wall_budget_hit
         )
     }
 }
@@ -671,6 +675,7 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
         checkpoint: String::new(),
         first_loss: 0.0,
         reached_end: false,
+        wall_budget_hit: false,
         ordinal: 0,
         label_records,
     };
@@ -679,8 +684,19 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
     let mut loss_tail = 0.0f64;
     let mut checkpoint_path = String::new();
     let use_teacher = options.distill_weight > 0.0 && options.labels.is_some();
+    let deadline = if options.wall_seconds == 0 {
+        None
+    } else {
+        Some(started + std::time::Duration::from_secs(options.wall_seconds))
+    };
 
     for step_index in 0..options.steps {
+        if let Some(limit) = deadline {
+            if Instant::now() >= limit {
+                report.wall_budget_hit = true;
+                break;
+            }
+        }
         let global_step = (start_step + step_index) as u32;
         let filled = stream.fill(&mut batch, options.batch, use_teacher)?;
         if !filled {
