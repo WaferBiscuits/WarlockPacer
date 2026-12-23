@@ -21,6 +21,10 @@ on:
         description: "4-game duplicate sets per shard"
         required: false
         default: "64"
+      shards:
+        description: "number of parallel seed shards (1..16)"
+        required: false
+        default: "4"
       seed_base:
         description: "starting seed nonce for shard 0"
         required: false
@@ -34,7 +38,25 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    if: vars.TRAINING_ENABLED != 'false'
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - id: set
+        env:
+          SHARDS: ${{ inputs.shards }}
+        run: |
+          set -euo pipefail
+          python3 -c '
+          import json, os
+          n = max(1, min(16, int(os.environ["SHARDS"])))
+          print("matrix=" + json.dumps(list(range(n))))
+          ' >> "$GITHUB_OUTPUT"
+
   eval:
+    needs: plan
     if: vars.TRAINING_ENABLED != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -42,7 +64,7 @@ jobs:
       fail-fast: false
       max-parallel: 16
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -130,4 +152,34 @@ jobs:
         with:
           name: eval-${{ inputs.run_id }}-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: out/
+          retention-days: 90
+
+  aggregate:
+    needs: eval
+    if: always() && needs.eval.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: eval-${{ inputs.run_id }}-shard-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: eval_shards
+      - name: Aggregate shard reports
+        run: |
+          set -euo pipefail
+          python3 scripts/eval_aggregate.py eval_shards > eval_summary.json
+          cat eval_summary.json
+          {
+            echo "### eval ${{ inputs.run_id }} aggregate"
+            echo '```json'
+            cat eval_summary.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-${{ inputs.run_id }}-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: eval_summary.json
           retention-days: 90
