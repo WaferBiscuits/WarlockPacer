@@ -35,9 +35,10 @@
       "hanchan": 18000,
       "decision_range": [
         0,
-        19069872
+        10013623
       ],
-      "purpose": "M1 pure BC baseline and distillation smoke"
+      "purpose": "M1 pure BC baseline and distillation smoke",
+      "description": "first 18000 hanchan of data/tenhou-00000.parquet, 10013623 trainable states"
     },
     "train_full": {
       "shards": [
@@ -88,5 +89,32 @@
     "D0 is a strict prefix of data/tenhou-00000.parquet",
     "all splits filtered with kyoku_first == 0",
     "decision ordinals are counted per filtered hanchan stream order"
-  ]
+  ],
+  "trainable_states": {
+    "definition": "mask non empty AND event maps to an action slot AND that slot is legal",
+    "d0_total": 10013623,
+    "d0_hanchan": 18000,
+    "states_per_hanchan": 556.31,
+    "measured_by": "jong4c tenhou-count (run 51339526599)",
+    "ordinal_checkpoints": {
+      "1000": 544475,
+      "2000": 1108865,
+      "3000": 1666153,
+      "4000": 2219221,
+      "5000": 2770459,
+      "6000": 3327350,
+      "7000": 3889725,
+      "8000": 4453864,
+      "9000": 5010708,
+      "10000": 5563319,
+      "11000": 6121608,
+      "12000": 6677055,
+      "13000": 7234546,
+      "14000": 7794587,
+      "15000": 8360283,
+      "16000": 8911057,
+      "17000": 9457937,
+      "18000": 10013623
+    }
+  }
 }
