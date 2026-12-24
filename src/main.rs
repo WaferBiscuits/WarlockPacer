@@ -175,6 +175,34 @@ fn run() -> Result<(), String> {
             println!("{}", report.to_json());
             Ok(())
         }
+        "label-check" => {
+            let raw = args.next().ok_or_else(usage_label_check)?;
+            let paths = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>();
+            let expected = args.next().and_then(|value| value.parse::<u64>().ok());
+            let audit = train::audit_labels(paths)
+                .map_err(|error| format!("label audit failed: {:#}", error))?;
+            println!("{}", audit.to_json());
+            if let Some(expected) = expected {
+                if audit.records as u64 != expected {
+                    return Err(format!(
+                        "label record count {} does not match expected {}",
+                        audit.records, expected
+                    ));
+                }
+            }
+            if !audit.is_contiguous() {
+                return Err(format!(
+                    "labels are not contiguous: non_monotonic={} duplicates={}",
+                    audit.non_monotonic, audit.duplicates
+                ));
+            }
+            Ok(())
+        }
         "train" => {
             let shard = args.next().ok_or_else(usage_train)?;
             let out_dir = args.next().ok_or_else(usage_train)?;
@@ -382,6 +410,10 @@ fn run() -> Result<(), String> {
 
 fn usage_label() -> String {
     "usage: mortal-label <shard.parquet> <out.bin> <weights.safetensors> [chunk] [max_states] [max_hanchan] [threads] [start_hanchan] [ordinal_base]".to_string()
+}
+
+fn usage_label_check() -> String {
+    "usage: label-check <labels.bin[,labels2.bin...]> [expected_records]".to_string()
 }
 
 fn usage_count() -> String {

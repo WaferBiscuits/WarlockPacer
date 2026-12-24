@@ -1016,6 +1016,80 @@ fn build_distillation_loss(
     Ok((combined, kl_value, valid_count, present_count))
 }
 
+pub struct LabelAudit {
+    pub files: usize,
+    pub records: usize,
+    pub first_ordinal: u32,
+    pub last_ordinal: u32,
+    pub non_monotonic: u64,
+    pub duplicates: u64,
+}
+
+impl LabelAudit {
+    pub fn to_json(&self) -> String {
+        format!(
+            concat!(
+                "{{\n",
+                "  \"files\": {},\n",
+                "  \"records\": {},\n",
+                "  \"first_ordinal\": {},\n",
+                "  \"last_ordinal\": {},\n",
+                "  \"contiguous_span\": {},\n",
+                "  \"non_monotonic\": {},\n",
+                "  \"duplicates\": {}\n",
+                "}}"
+            ),
+            self.files,
+            self.records,
+            self.first_ordinal,
+            self.last_ordinal,
+            self.last_ordinal as u64 - self.first_ordinal as u64 + 1,
+            self.non_monotonic,
+            self.duplicates
+        )
+    }
+
+    pub fn is_contiguous(&self) -> bool {
+        self.non_monotonic == 0 && self.duplicates == 0
+    }
+}
+
+pub fn audit_labels(paths: Vec<PathBuf>) -> Result<LabelAudit> {
+    let files = paths.len();
+    let mut cursor = LabelCursor::open_many(paths)?;
+    let records = cursor.records();
+    let mut first_ordinal = 0u32;
+    let mut last_ordinal = 0u32;
+    let mut non_monotonic = 0u64;
+    let mut duplicates = 0u64;
+    let mut seen = 0usize;
+    let mut previous: Option<u32> = None;
+    while let Some(ordinal) = cursor.peek_ordinal()? {
+        if let Some(prev) = previous {
+            if ordinal == prev {
+                duplicates += 1;
+            } else if ordinal < prev {
+                non_monotonic += 1;
+            }
+        }
+        if seen == 0 {
+            first_ordinal = ordinal;
+        }
+        previous = Some(ordinal);
+        seen += 1;
+        cursor.skip();
+    }
+    last_ordinal = previous.unwrap_or(0);
+    Ok(LabelAudit {
+        files,
+        records,
+        first_ordinal,
+        last_ordinal,
+        non_monotonic,
+        duplicates,
+    })
+}
+
 pub fn load_student(path: &Path) -> Result<ConvFormer> {
     let device = Device::Cpu;
     let model = ConvFormer::new(shape_s_2m(PLANES, SCALARS), &device)?;
