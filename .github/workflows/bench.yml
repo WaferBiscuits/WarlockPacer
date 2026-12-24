@@ -46,8 +46,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/vendor-libriichi
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.89.0"
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
       - run: mkdir -p out && uname -a > out/uname.txt && lscpu > out/lscpu.txt && free -m > out/mem.txt && df -h > out/disk.txt && cat third_party/vendor-commit.txt > out/vendor_commit.txt

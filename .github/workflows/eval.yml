@@ -70,8 +70,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/vendor-libriichi
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.89.0"
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
       - run: mkdir -p out && uname -a > out/uname.txt && lscpu > out/lscpu.txt && free -m > out/mem.txt && df -h > out/disk.txt
@@ -156,13 +157,14 @@ jobs:
 
   aggregate:
     needs: eval
-    if: always() && needs.eval.result == 'success'
+    if: always() && needs.eval.result != 'cancelled'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           pattern: eval-${{ inputs.run_id }}-shard-*-${{ github.run_id }}-${{ github.run_attempt }}
           path: eval_shards
