@@ -30,6 +30,59 @@ pub fn shape_s_2m(planes: usize, scalars: usize) -> ModelShape {
     }
 }
 
+pub fn shape_s_1m(planes: usize, scalars: usize) -> ModelShape {
+    ModelShape {
+        name: "S-1M",
+        d_model: 128,
+        layers: 4,
+        heads: 4,
+        ffn_hidden: 256,
+        planes,
+        scalars,
+        tiles: 34,
+        action_slots: 43,
+    }
+}
+
+pub fn shape_s_3m(planes: usize, scalars: usize) -> ModelShape {
+    ModelShape {
+        name: "S-3M",
+        d_model: 192,
+        layers: 7,
+        heads: 6,
+        ffn_hidden: 384,
+        planes,
+        scalars,
+        tiles: 34,
+        action_slots: 43,
+    }
+}
+
+pub fn shape_s_2m_wide(planes: usize, scalars: usize) -> ModelShape {
+    ModelShape {
+        name: "S-2M-W",
+        d_model: 224,
+        layers: 4,
+        heads: 4,
+        ffn_hidden: 448,
+        planes,
+        scalars,
+        tiles: 34,
+        action_slots: 43,
+    }
+}
+
+pub fn shape_by_name(name: &str, planes: usize, scalars: usize) -> Option<ModelShape> {
+    match name {
+        "s-2m" | "s" | "2m" => Some(shape_s_2m(planes, scalars)),
+        "s-1m" | "1m" => Some(shape_s_1m(planes, scalars)),
+        "s-3m" | "3m" => Some(shape_s_3m(planes, scalars)),
+        "s-2m-w" | "wide" => Some(shape_s_2m_wide(planes, scalars)),
+        "m-4m" | "m" | "4m" => Some(shape_m_4m(planes, scalars)),
+        _ => None,
+    }
+}
+
 pub fn shape_m_4m(planes: usize, scalars: usize) -> ModelShape {
     ModelShape {
         name: "M-4M",

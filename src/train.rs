@@ -16,7 +16,7 @@ use riichi::chi_type::ChiType;
 use riichi::mjai::Event;
 use riichi::state::PlayerState;
 
-use crate::train_bench::{ConvFormer, ModelShape, shape_s_2m};
+use crate::train_bench::{ConvFormer, ModelShape, shape_by_name, shape_s_2m};
 
 pub const OUR_SLOTS: usize = 43;
 pub const PLANES: usize = 56;
@@ -645,6 +645,7 @@ pub struct TrainOptions {
     pub temperature: f64,
     pub resume: Option<PathBuf>,
     pub wall_seconds: u64,
+    pub shape: String,
 }
 
 pub struct TrainReport {
@@ -776,7 +777,8 @@ fn distillation_loss(
 
 pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
     let device = Device::Cpu;
-    let shape: ModelShape = shape_s_2m(PLANES, SCALARS);
+    let shape: ModelShape = shape_by_name(&options.shape, PLANES, SCALARS)
+        .ok_or_else(|| anyhow!("unknown model shape {}", options.shape))?;
     let model = ConvFormer::new(shape, &device)?;
     let vars: Vec<Var> = model.all_vars().into_iter().cloned().collect();
     let mut optimizer = AdamW::new(0.9, 0.95, 1e-8, 0.01);
@@ -786,6 +788,15 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
 
     if let Some(resume) = &options.resume {
         let (weights, meta) = load_checkpoint(resume, &device)?;
+        if let Some(name) = decode_shape_name(&weights) {
+            if name.to_lowercase() != shape.name.to_lowercase() {
+                anyhow::bail!(
+                    "checkpoint shape {} does not match requested shape {}",
+                    name,
+                    shape.name
+                );
+            }
+        }
         for (index, var) in vars.iter().enumerate() {
             let name = format!("w{index}");
             let tensor = weights
@@ -907,13 +918,13 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
 
         if step_index % 50 == 49 {
             let path = options.out_dir.join("ckpt.safetensors");
-            save_checkpoint(&path, &vars, start_step + step_index + 1, stream.ordinal())?;
+            save_checkpoint(&path, &vars, start_step + step_index + 1, stream.ordinal(), &shape)?;
             checkpoint_path = path.display().to_string();
         }
     }
 
     let path = options.out_dir.join("ckpt.safetensors");
-    save_checkpoint(&path, &vars, start_step + report.steps, stream.ordinal())?;
+    save_checkpoint(&path, &vars, start_step + report.steps, stream.ordinal(), &shape)?;
     checkpoint_path = path.display().to_string();
 
     report.checkpoint = checkpoint_path;
@@ -1092,13 +1103,16 @@ pub fn audit_labels(paths: Vec<PathBuf>) -> Result<LabelAudit> {
 
 pub fn load_student(path: &Path) -> Result<ConvFormer> {
     let device = Device::Cpu;
-    let model = ConvFormer::new(shape_s_2m(PLANES, SCALARS), &device)?;
     let (tensors, _) = load_checkpoint(path, &device)?;
+    let shape_name = decode_shape_name(&tensors).unwrap_or_else(|| "S-2M".to_string());
+    let shape = shape_by_name(&shape_name.to_lowercase(), PLANES, SCALARS)
+        .unwrap_or_else(|| shape_s_2m(PLANES, SCALARS));
+    let model = ConvFormer::new(shape, &device)?;
     for (index, var) in model.all_vars().iter().enumerate() {
-        let name = format!("w{index}");
+        let key = format!("w{index}");
         let tensor = tensors
-            .get(&name)
-            .ok_or_else(|| anyhow!("student checkpoint is missing {name}"))?;
+            .get(&key)
+            .ok_or_else(|| anyhow!("student checkpoint is missing {key}"))?;
         var.set(tensor)?;
     }
     Ok(model)
@@ -1125,7 +1139,34 @@ struct CheckpointMeta {
     ordinal: u32,
 }
 
-fn save_checkpoint(path: &Path, vars: &[Var], step: usize, ordinal: u32) -> Result<()> {
+const SHAPE_TENSOR: &str = "shape_name";
+
+fn encode_shape_name(shape: &ModelShape) -> Tensor {
+    let mut codes = vec![0.0f32; 16];
+    for (index, byte) in shape.name.bytes().enumerate().take(16) {
+        codes[index] = f32::from(byte);
+    }
+    Tensor::from_vec(codes, 16, &Device::Cpu).expect("shape tensor")
+}
+
+fn decode_shape_name(tensors: &HashMap<String, Tensor>) -> Option<String> {
+    let tensor = tensors.get(SHAPE_TENSOR)?;
+    let codes = tensor.to_vec1::<f32>().ok()?;
+    let bytes: Vec<u8> = codes
+        .iter()
+        .map(|value| *value as u8)
+        .take_while(|byte| *byte != 0)
+        .collect();
+    String::from_utf8(bytes).ok()
+}
+
+fn save_checkpoint(
+    path: &Path,
+    vars: &[Var],
+    step: usize,
+    ordinal: u32,
+    shape: &ModelShape,
+) -> Result<()> {
     let mut tensors: HashMap<String, Tensor> = HashMap::with_capacity(vars.len() + 8);
     for (index, var) in vars.iter().enumerate() {
         tensors.insert(format!("w{index}"), var.as_tensor().clone());
@@ -1138,6 +1179,7 @@ fn save_checkpoint(path: &Path, vars: &[Var], step: usize, ordinal: u32) -> Resu
         "ordinal".to_string(),
         Tensor::from_vec(vec![ordinal as f32], 1, &Device::Cpu)?,
     );
+    tensors.insert(SHAPE_TENSOR.to_string(), encode_shape_name(shape));
     let tmp = path.with_extension("tmp");
     candle_core::safetensors::save(&tensors, &tmp)?;
     std::fs::rename(&tmp, path)?;
@@ -1147,7 +1189,7 @@ fn save_checkpoint(path: &Path, vars: &[Var], step: usize, ordinal: u32) -> Resu
         "step": step,
         "ordinal": ordinal,
         "written_unix": SystemTime::now().duration_since(UNIX_EPOCH).map(|v| v.as_secs()).unwrap_or(0),
-        "model": "S-2M",
+        "model": shape.name,
         "planes": PLANES,
         "scalars": SCALARS,
         "slots": OUR_SLOTS,
