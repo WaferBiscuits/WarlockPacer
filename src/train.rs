@@ -257,6 +257,11 @@ pub struct SampleStream {
     labels: Option<LabelCursor>,
     ordinal: u32,
     next_ordinal: u32,
+    last_label_ordinal: Option<u32>,
+    label_skipped_duplicates: u64,
+    ordinal_drift_min: i64,
+    ordinal_drift_max: i64,
+    ordinal_drift_last: i64,
 }
 
 impl SampleStream {
@@ -275,6 +280,11 @@ impl SampleStream {
             labels,
             ordinal: 0,
             next_ordinal: 0,
+            last_label_ordinal: None,
+            label_skipped_duplicates: 0,
+            ordinal_drift_min: i64::MAX,
+            ordinal_drift_max: i64::MIN,
+            ordinal_drift_last: 0,
         };
         stream.open_shard(shard)?;
         Ok(stream)
@@ -286,6 +296,25 @@ impl SampleStream {
 
     pub fn records(&self) -> Option<usize> {
         self.labels.as_ref().map(|labels| labels.records())
+    }
+
+    pub fn drift_bounds(&self) -> (i64, i64, i64, u64) {
+        let low = if self.ordinal_drift_min == i64::MAX {
+            0
+        } else {
+            self.ordinal_drift_min
+        };
+        let high = if self.ordinal_drift_max == i64::MIN {
+            0
+        } else {
+            self.ordinal_drift_max
+        };
+        (
+            low,
+            high,
+            self.ordinal_drift_last,
+            self.label_skipped_duplicates,
+        )
     }
 
     fn open_shard(&mut self, shard: &Path) -> Result<()> {
@@ -311,6 +340,11 @@ impl SampleStream {
         if let Some(labels) = self.labels.as_mut() {
             labels.rewind()?;
         }
+        self.last_label_ordinal = None;
+        self.label_skipped_duplicates = 0;
+        self.ordinal_drift_min = i64::MAX;
+        self.ordinal_drift_max = i64::MIN;
+        self.ordinal_drift_last = 0;
         self.open_shard(shard)
     }
 
@@ -431,16 +465,27 @@ impl SampleStream {
         let Some(labels) = self.labels.as_mut() else {
             return Ok(None);
         };
-        while let Some(ordinal) = labels.peek_ordinal()? {
-            if ordinal < expected {
-                labels.skip();
-            } else if ordinal == expected {
-                return Ok(labels.take());
-            } else {
+        loop {
+            let Some(ordinal) = labels.peek_ordinal()? else {
                 return Ok(None);
+            };
+            if let Some(last) = self.last_label_ordinal {
+                if ordinal <= last {
+                    labels.skip();
+                    self.label_skipped_duplicates += 1;
+                    continue;
+                }
             }
+            let Some(record) = labels.take() else {
+                return Ok(None);
+            };
+            self.last_label_ordinal = Some(ordinal);
+            let drift = i64::from(ordinal) - i64::from(expected);
+            self.ordinal_drift_min = self.ordinal_drift_min.min(drift);
+            self.ordinal_drift_max = self.ordinal_drift_max.max(drift);
+            self.ordinal_drift_last = drift;
+            return Ok(Some(record));
         }
-        Ok(None)
     }
 
     pub fn fill(
@@ -620,6 +665,10 @@ pub struct TrainReport {
     pub teacher_rows: u64,
     pub teacher_present: u64,
     pub teacher_slot_rejected: u64,
+    pub teacher_drift_min: i64,
+    pub teacher_drift_max: i64,
+    pub teacher_drift_last: i64,
+    pub label_skipped_duplicates: u64,
     pub reached_end: bool,
     pub wall_budget_hit: bool,
     pub ordinal: u32,
@@ -643,6 +692,10 @@ impl TrainReport {
                 "  \"teacher_rows\": {},\n",
                 "  \"teacher_present\": {},\n",
                 "  \"teacher_slot_rejected\": {},\n",
+                "  \"teacher_drift_min\": {},\n",
+                "  \"teacher_drift_max\": {},\n",
+                "  \"teacher_drift_last\": {},\n",
+                "  \"label_skipped_duplicates\": {},\n",
                 "  \"learning_rate\": {:.6},\n",
                 "  \"wall_seconds\": {:.3},\n",
                 "  \"states_per_second\": {:.2},\n",
@@ -666,6 +719,10 @@ impl TrainReport {
             self.teacher_rows,
             self.teacher_present,
             self.teacher_slot_rejected,
+            self.teacher_drift_min,
+            self.teacher_drift_max,
+            self.teacher_drift_last,
+            self.label_skipped_duplicates,
             self.learning_rate,
             self.wall_seconds,
             self.states_per_second,
@@ -763,6 +820,10 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
         teacher_rows: 0,
         teacher_present: 0,
         teacher_slot_rejected: 0,
+        teacher_drift_min: 0,
+        teacher_drift_max: 0,
+        teacher_drift_last: 0,
+        label_skipped_duplicates: 0,
         reached_end: false,
         wall_budget_hit: false,
         ordinal: 0,
@@ -878,6 +939,11 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
     report.teacher_rows = teacher_rows;
     report.teacher_present = teacher_present;
     report.teacher_slot_rejected = teacher_slot_rejected;
+    let (drift_min, drift_max, drift_last, skipped_duplicates) = stream.drift_bounds();
+    report.teacher_drift_min = drift_min;
+    report.teacher_drift_max = drift_max;
+    report.teacher_drift_last = drift_last;
+    report.label_skipped_duplicates = skipped_duplicates;
     report.final_loss = loss_tail;
     Ok(report)
 }
