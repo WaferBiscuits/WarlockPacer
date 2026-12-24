@@ -618,6 +618,8 @@ pub struct TrainReport {
     pub mean_ce: f64,
     pub mean_kl: f64,
     pub teacher_rows: u64,
+    pub teacher_present: u64,
+    pub teacher_slot_rejected: u64,
     pub reached_end: bool,
     pub wall_budget_hit: bool,
     pub ordinal: u32,
@@ -639,6 +641,8 @@ impl TrainReport {
                 "  \"mean_ce\": {:.4},\n",
                 "  \"mean_kl\": {:.4},\n",
                 "  \"teacher_rows\": {},\n",
+                "  \"teacher_present\": {},\n",
+                "  \"teacher_slot_rejected\": {},\n",
                 "  \"learning_rate\": {:.6},\n",
                 "  \"wall_seconds\": {:.3},\n",
                 "  \"states_per_second\": {:.2},\n",
@@ -660,6 +664,8 @@ impl TrainReport {
             self.mean_ce,
             self.mean_kl,
             self.teacher_rows,
+            self.teacher_present,
+            self.teacher_slot_rejected,
             self.learning_rate,
             self.wall_seconds,
             self.states_per_second,
@@ -755,6 +761,8 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
         mean_ce: 0.0,
         mean_kl: 0.0,
         teacher_rows: 0,
+        teacher_present: 0,
+        teacher_slot_rejected: 0,
         reached_end: false,
         wall_budget_hit: false,
         ordinal: 0,
@@ -768,6 +776,8 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
     let mut last_ce = 0.0f64;
     let mut last_kl = 0.0f64;
     let mut teacher_rows = 0u64;
+    let mut teacher_present = 0u64;
+    let mut teacher_slot_rejected = 0u64;
     let mut checkpoint_path = String::new();
     let use_teacher = options.distill_weight > 0.0 && !options.labels.is_empty();
     let deadline = if options.wall_seconds == 0 {
@@ -803,14 +813,16 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
         let logits = model.forward(&planes, &scalars, &device)?;
         let ce = masked_cross_entropy(&logits, &masks, &actions)?;
         let ce_value = ce.to_scalar::<f32>()? as f64;
-        let (loss, kl_value, valid_rows) = if use_teacher {
-            let (combined, kl, valid) =
+        let (loss, kl_value, valid_rows, present_rows) = if use_teacher {
+            let outcome =
                 build_distillation_loss(&logits, &masks, &batch, count, options, &device, &ce)?;
-            (combined, kl, valid)
+            (outcome.0, outcome.1, outcome.2, outcome.3)
         } else {
-            (ce, 0.0, 0)
+            (ce, 0.0, 0, 0)
         };
         teacher_rows += valid_rows as u64;
+        teacher_present += present_rows as u64;
+        teacher_slot_rejected += present_rows.saturating_sub(valid_rows) as u64;
         ce_sum += ce_value;
         kl_sum += kl_value;
         last_ce = ce_value;
@@ -864,6 +876,8 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
     report.last_ce = last_ce;
     report.last_kl = last_kl;
     report.teacher_rows = teacher_rows;
+    report.teacher_present = teacher_present;
+    report.teacher_slot_rejected = teacher_slot_rejected;
     report.final_loss = loss_tail;
     Ok(report)
 }
@@ -876,15 +890,17 @@ fn build_distillation_loss(
     options: &TrainOptions,
     device: &Device,
     ce: &Tensor,
-) -> Result<(Tensor, f64, usize)> {
+) -> Result<(Tensor, f64, usize, usize)> {
     let mut teacher_values = vec![0.0f32; count * OUR_SLOTS];
     let mut teacher_mask = vec![0.0f32; count * OUR_SLOTS];
     let mut row_valid = vec![0.0f32; count];
     let mut valid_count = 0usize;
+    let mut present_count = 0usize;
     for (row, record) in batch.teacher.iter().enumerate() {
         let Some(record) = record else {
             continue;
         };
+        present_count += 1;
         let mut row_has_slot = false;
         for index in 0..LABEL_TOP_K {
             if record.slots[index] == u8::MAX {
@@ -910,7 +926,7 @@ fn build_distillation_loss(
         }
     }
     if valid_count == 0 {
-        return Ok((ce.clone(), 0.0, 0));
+        return Ok((ce.clone(), 0.0, 0, present_count));
     }
     let teacher = Tensor::from_vec(teacher_values, (count, OUR_SLOTS), device)?;
     let teacher_mask = Tensor::from_vec(teacher_mask, (count, OUR_SLOTS), device)?;
@@ -926,12 +942,12 @@ fn build_distillation_loss(
     )?;
     let kl_value = kl.to_scalar::<f32>()? as f64;
     if !kl_value.is_finite() {
-        return Ok((ce.clone(), 0.0, 0));
+        return Ok((ce.clone(), 0.0, 0, present_count));
     }
     let weight = options.distill_weight;
     let combined = (ce.affine(1.0 - weight, 0.0)?
         + kl.affine(weight * options.temperature * options.temperature, 0.0)?)?;
-    Ok((combined, kl_value, valid_count))
+    Ok((combined, kl_value, valid_count, present_count))
 }
 
 pub fn load_student(path: &Path) -> Result<ConvFormer> {
