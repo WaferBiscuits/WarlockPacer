@@ -45,6 +45,8 @@ pub struct LabelReport {
     pub avg_legal_kept: f32,
     pub threads: usize,
     pub skipped: u64,
+    pub fallback_slots: u64,
+    pub empty_records: u64,
 }
 
 impl LabelReport {
@@ -68,7 +70,9 @@ impl LabelReport {
                 "  \"infer_seconds\": {:.3},\n",
                 "  \"wall_seconds\": {:.3},\n",
                 "  \"states_per_second\": {:.2},\n",
-                "  \"avg_legal_kept\": {:.3}\n",
+                "  \"avg_legal_kept\": {:.3},\n",
+                "  \"fallback_slots\": {},\n",
+                "  \"empty_records\": {}\n",
                 "}}"
             ),
             self.shard,
@@ -87,7 +91,9 @@ impl LabelReport {
             self.infer_seconds,
             self.wall_seconds,
             self.states_per_second,
-            self.avg_legal_kept
+            self.avg_legal_kept,
+            self.fallback_slots,
+            self.empty_records
         )
     }
 }
@@ -98,6 +104,8 @@ struct LabelStats {
     encoded: AtomicU64,
     batches: AtomicU64,
     kept_sum: AtomicU64,
+    fallback_slots: AtomicU64,
+    empty_records: AtomicU64,
 }
 
 impl LabelStats {
@@ -107,6 +115,8 @@ impl LabelStats {
             infer_nanos: AtomicU64::new(0),
             encoded: AtomicU64::new(0),
             batches: AtomicU64::new(0),
+            fallback_slots: AtomicU64::new(0),
+            empty_records: AtomicU64::new(0),
             kept_sum: AtomicU64::new(0),
         }
     }
@@ -290,11 +300,28 @@ fn flush(
                 folded[target] = row[slot];
             }
         }
+        let best_finite = folded
+            .iter()
+            .copied()
+            .filter(|value| value.is_finite())
+            .fold(f32::NEG_INFINITY, f32::max);
+        let fallback = if best_finite.is_finite() {
+            best_finite - 1.0
+        } else {
+            -128.0
+        };
         let mut pairs: Vec<(f32, u8)> = item
             .legal
             .iter()
-            .map(|slot| (folded[*slot], *slot as u8))
-            .filter(|(value, _)| value.is_finite())
+            .map(|slot| {
+                let value = folded[*slot];
+                if value.is_finite() {
+                    (value, *slot as u8)
+                } else {
+                    stats.fallback_slots.fetch_add(1, Ordering::Relaxed);
+                    (fallback, *slot as u8)
+                }
+            })
             .collect();
         pairs.sort_by(|left, right| {
             right
@@ -305,6 +332,7 @@ fn flush(
         });
         let kept = pairs.len().min(TOP_K);
         if kept == 0 {
+            stats.empty_records.fetch_add(1, Ordering::Relaxed);
             continue;
         }
         stats.kept_sum.fetch_add(kept as u64, Ordering::Relaxed);
@@ -484,6 +512,8 @@ pub fn run_label(
     report.encode_seconds = stats.encode_nanos.load(Ordering::Relaxed) as f64 / 1e9;
     report.infer_seconds = stats.infer_nanos.load(Ordering::Relaxed) as f64 / 1e9;
     report.batches = stats.batches.load(Ordering::Relaxed);
+    report.fallback_slots = stats.fallback_slots.load(Ordering::Relaxed);
+    report.empty_records = stats.empty_records.load(Ordering::Relaxed);
     report.avg_legal_kept = if report.written == 0 {
         0.0
     } else {
