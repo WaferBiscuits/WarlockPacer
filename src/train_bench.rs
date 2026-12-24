@@ -4,6 +4,7 @@ use anyhow::Result;
 use candle_core::{D, DType, Device, Tensor, Var};
 use candle_nn::ops::{log_softmax, softmax};
 
+#[derive(Clone, Copy)]
 pub struct ModelShape {
     pub name: &'static str,
     pub d_model: usize,
