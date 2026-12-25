@@ -116,6 +116,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
           KEY: ${{ inputs.key }}
           MODE: ${{ inputs.mode }}
+          RUST_BACKTRACE: "1"
         run: |
           set -euo pipefail
           SEED="$(( SEED_BASE + SHARD * SETS ))"
@@ -124,14 +125,14 @@ jobs:
             RAYON_NUM_THREADS=4 timeout --signal=TERM --kill-after=60 "5400s" \
               "$BIN" arena-student "$CHALLENGER_PATH" "$CHAMPION_PATH" "$SETS" "$SEED" "$KEY" \
               > out/arena_report.json 2> out/arena_time.txt || {
-                tail -n 40 out/arena_time.txt >&2
+                tail -n 200 out/arena_time.txt >&2
                 exit 1
               }
           else
             RAYON_NUM_THREADS=4 timeout --signal=TERM --kill-after=60 "5400s" \
               "$BIN" arena "$CHALLENGER_PATH" "$CHAMPION_PATH" "$SETS" "$SEED" "$KEY" \
               > out/arena_report.json 2> out/arena_time.txt || {
-                tail -n 40 out/arena_time.txt >&2
+                tail -n 200 out/arena_time.txt >&2
                 exit 1
               }
           fi
@@ -169,9 +170,11 @@ jobs:
           pattern: eval-${{ inputs.run_id }}-shard-*-${{ github.run_id }}-${{ github.run_attempt }}
           path: eval_shards
       - name: Aggregate shard reports
+        env:
+          EXPECTED: ${{ inputs.shards }}
         run: |
           set -euo pipefail
-          python3 scripts/eval_aggregate.py eval_shards > eval_summary.json
+          python3 scripts/eval_aggregate.py eval_shards --expected-shards="$EXPECTED" > eval_summary.json || true
           cat eval_summary.json
           {
             echo "### eval ${{ inputs.run_id }} aggregate"
@@ -179,6 +182,7 @@ jobs:
             cat eval_summary.json
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          python3 -c 'import json, sys; summary = json.load(open("eval_summary.json")); missing = summary["missing_shards"]; print("missing shards", missing, "of", summary["expected_shards"], file=sys.stderr) if missing else None; sys.exit(1 if missing else 0)'
       - uses: actions/upload-artifact@v4
         if: always()
         with:

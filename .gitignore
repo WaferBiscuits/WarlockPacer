@@ -12,3 +12,5 @@
 *.tmp
 /out
 /cache
+__pycache__/
+*.pyc

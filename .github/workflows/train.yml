@@ -39,6 +39,10 @@ on:
         description: model shape (s-1m / s-2m / s-3m / s-2m-w / m-4m)
         required: false
         default: "s-2m"
+      temperature:
+        description: distillation temperature applied when distill > 0
+        required: false
+        default: "1.0"
       wall_minutes:
         description: internal wall clock budget for the trainer
         required: false
@@ -129,6 +133,8 @@ jobs:
           RESUME_URL: ${{ inputs.resume_url }}
           WALL_MINUTES: ${{ inputs.wall_minutes }}
           SHAPE: ${{ inputs.shape }}
+          TEMPERATURE: ${{ inputs.temperature }}
+          RUST_BACKTRACE: "1"
         run: |
           set -euo pipefail
           budget="$(( WALL_MINUTES * 60 ))"
@@ -141,9 +147,9 @@ jobs:
             ./target/x86_64-unknown-linux-gnu/release/jong4c train \
               "$RUNNER_TEMP/shard.parquet" \
               out/train \
-              "$BATCH" "$STEPS" "$LR" "$labels" "$DISTILL" "$resume" "$(( inner / 60 ))" "$SHAPE" \
+              "$BATCH" "$STEPS" "$LR" "$labels" "$DISTILL" "$resume" "$(( inner / 60 ))" "$SHAPE" "$TEMPERATURE" \
             > out/train_report.json 2> out/train_time.txt || {
-              tail -n 40 out/train_time.txt >&2
+              tail -n 200 out/train_time.txt >&2
               exit 1
             }
           cat out/train_report.json

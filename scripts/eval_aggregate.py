@@ -4,7 +4,18 @@
 import json
 import math
 import pathlib
+import re
 import sys
+
+SHARD_PATTERN = re.compile(r"shard-(\d+)-")
+
+
+def shard_id(path: pathlib.Path):
+    for part in reversed(path.parts):
+        match = SHARD_PATTERN.search(part)
+        if match:
+            return int(match.group(1))
+    return None
 
 
 def load_reports(root: pathlib.Path):
@@ -17,7 +28,7 @@ def load_reports(root: pathlib.Path):
     return reports
 
 
-def aggregate(reports):
+def aggregate(reports, expected_shards=None):
     total_sets = 0
     total_games = 0
     total_illegal = 0
@@ -55,6 +66,15 @@ def aggregate(reports):
     if total_games == 0:
         raise SystemExit("no games found in arena reports")
 
+    shard_ids = sorted(
+        {sid for sid in (shard_id(path) for path, _, _ in reports) if sid is not None}
+    )
+    missing_shards = (
+        [index for index in range(expected_shards) if index not in set(shard_ids)]
+        if expected_shards
+        else []
+    )
+
     rank_sum = sum((index + 1) * count for index, count in enumerate(ranks))
     mean_rank = rank_sum / total_games
     variance = (
@@ -65,6 +85,9 @@ def aggregate(reports):
 
     return {
         "shards": len(reports),
+        "shard_ids": shard_ids,
+        "expected_shards": expected_shards,
+        "missing_shards": missing_shards,
         "challenger": sorted(challengers),
         "champion": sorted(champions),
         "sets": total_sets,
@@ -85,12 +108,26 @@ def aggregate(reports):
 
 
 def main():
-    root = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(".")
+    root = None
+    expected_shards = None
+    for arg in sys.argv[1:]:
+        if arg.startswith("--expected-shards="):
+            expected_shards = int(arg.split("=", 1)[1])
+        elif root is None:
+            root = pathlib.Path(arg)
+    if root is None:
+        root = pathlib.Path(".")
     reports = load_reports(root)
     if not reports:
         raise SystemExit(f"no arena_report.json found under {root}")
-    summary = aggregate(reports)
+    summary = aggregate(reports, expected_shards)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
+    if summary["missing_shards"]:
+        print(
+            f"missing shards: {summary['missing_shards']} (expected {expected_shards})",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

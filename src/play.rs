@@ -11,11 +11,101 @@ use riichi::mjai::{Event, EventExt};
 use riichi::state::PlayerState;
 use riichi::{must_tile, tu8};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::mortal_fast::MortalFast;
 
 const SLOTS: usize = 46;
 const SEAT_SPLITS: usize = 4;
+
+#[derive(Clone, Default)]
+pub struct IllegalMoves(Arc<AtomicU64>);
+
+impl IllegalMoves {
+    pub fn record(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+fn aka_slot_of(slot: usize) -> Option<usize> {
+    match slot {
+        4 => Some(34),
+        13 => Some(35),
+        22 => Some(36),
+        _ => None,
+    }
+}
+
+pub fn slot_is_legal(state: &PlayerState, discards: Option<&[bool; 37]>, slot: usize) -> bool {
+    let cans = state.last_cans();
+    let discard = |tile: usize| discards.is_some_and(|values| values[tile]);
+    match slot {
+        0..=33 => {
+            cans.can_discard
+                && (discard(slot) || aka_slot_of(slot).is_some_and(|aka| discard(aka)))
+        }
+        34..=36 => cans.can_discard && discard(slot),
+        37 => cans.can_riichi,
+        38 => cans.can_chi_low,
+        39 => cans.can_chi_mid,
+        40 => cans.can_chi_high,
+        41 => cans.can_pon,
+        42 => cans.can_daiminkan || cans.can_ankan || cans.can_kakan,
+        43 => cans.can_agari(),
+        44 => cans.can_ryukyoku,
+        _ => cans.can_pass(),
+    }
+}
+
+pub fn slot_is_engine_safe(state: &PlayerState, slot: usize) -> bool {
+    let discards = state
+        .last_cans()
+        .can_discard
+        .then(|| state.discard_candidates_aka());
+    slot_is_legal(state, discards.as_ref(), slot)
+}
+
+pub fn legal_fallback(state: &PlayerState) -> usize {
+    if slot_is_engine_safe(state, 43) {
+        return 43;
+    }
+    if state.last_cans().can_discard {
+        let candidates = state.discard_candidates_aka();
+        if let Some(slot) = (0..37).find(|slot| candidates[*slot]) {
+            return slot;
+        }
+    }
+    if slot_is_engine_safe(state, 44) {
+        return 44;
+    }
+    45
+}
+
+pub fn emit_action(
+    state: &PlayerState,
+    action: usize,
+    actor: u8,
+    illegal: &IllegalMoves,
+) -> Result<Event> {
+    let event = action_to_event(action, actor, state)?;
+    match state.validate_reaction(&event) {
+        Ok(()) => Ok(event),
+        Err(error) => {
+            if illegal.count() < 20 {
+                eprintln!("engine rejected action {action}: {error:#}");
+            }
+            illegal.record();
+            let fallback = legal_fallback(state);
+            let event = action_to_event(fallback, actor, state)?;
+            state.validate_reaction(&event)?;
+            Ok(event)
+        }
+    }
+}
 
 pub struct FastBatchAgent {
     teacher: Arc<MortalFast>,
@@ -24,11 +114,16 @@ pub struct FastBatchAgent {
     pending_mask: Vec<Option<[f32; SLOTS]>>,
     q: Vec<[f32; SLOTS]>,
     pending_any: bool,
+    illegal: IllegalMoves,
     name: String,
 }
 
 impl FastBatchAgent {
-    pub fn new(teacher: Arc<MortalFast>, player_ids: &[u8]) -> Result<Self> {
+    pub fn new(
+        teacher: Arc<MortalFast>,
+        player_ids: &[u8],
+        illegal: IllegalMoves,
+    ) -> Result<Self> {
         ensure!(player_ids.iter().all(|&id| matches!(id, 0..=3)));
         let size = player_ids.len();
         let name = format!("jong4c-fast-{}", teacher.simd_name());
@@ -39,6 +134,7 @@ impl FastBatchAgent {
             pending_mask: vec![None; size],
             q: vec![[f32::NEG_INFINITY; SLOTS]; size],
             pending_any: false,
+            illegal,
             name,
         })
     }
@@ -71,45 +167,21 @@ impl FastBatchAgent {
     }
 
     fn best_action(&self, state: &PlayerState, index: usize) -> usize {
-        let masks = state.last_cans();
+        let discards = state
+            .last_cans()
+            .can_discard
+            .then(|| state.discard_candidates_aka());
         let mut best = usize::MAX;
         let mut best_value = f32::NEG_INFINITY;
         for slot in 0..SLOTS {
-            let legal = match slot {
-                0..=36 => masks.can_discard,
-                37 => masks.can_riichi,
-                38 => masks.can_chi_low,
-                39 => masks.can_chi_mid,
-                40 => masks.can_chi_high,
-                41 => masks.can_pon,
-                42 => masks.can_daiminkan || masks.can_ankan || masks.can_kakan || masks.can_pass(),
-                43 => masks.can_agari(),
-                44 => masks.can_ryukyoku,
-                _ => masks.can_pass(),
-            };
-            if !legal {
+            if !slot_is_legal(state, discards.as_ref(), slot) {
                 continue;
-            }
-            if slot < 34 {
-                let tile = must_tile!(slot as u8);
-                if !state.discard_candidates_aka()[tile.as_usize()] {
-                    continue;
-                }
             }
             let value = self.q[index][slot];
             if value.total_cmp(&best_value).is_gt() {
                 best_value = value;
                 best = slot;
             }
-        }
-        if best == usize::MAX {
-            if masks.can_agari() {
-                return 43;
-            }
-            if masks.can_pass() {
-                return 45;
-            }
-            return 0;
         }
         best
     }
@@ -233,39 +305,43 @@ pub(crate) fn action_to_event(action: usize, actor: u8, state: &PlayerState) -> 
             } else {
                 return Ok(Event::None);
             };
+            let hand_tiles = [tile.deaka(); 4];
+            let hand_holds_aka = match tile.as_u8() {
+                tu8!(5m) => akas[0],
+                tu8!(5p) => akas[1],
+                tu8!(5s) => akas[2],
+                _ => false,
+            };
+            let consumed_triple = if hand_holds_aka {
+                [tile.akaize(), hand_tiles[1], hand_tiles[2]]
+            } else {
+                [hand_tiles[0], hand_tiles[1], hand_tiles[2]]
+            };
             if cans.can_daiminkan {
-                let consumed = if tile.is_aka() {
-                    [tile.deaka(); 3]
-                } else {
-                    [tile.akaize(), tile, tile]
-                };
                 Event::Daiminkan {
                     actor,
                     target: cans.target_actor,
                     pai: tile,
-                    consumed,
+                    consumed: consumed_triple,
                 }
             } else if cans.can_ankan {
                 Event::Ankan {
                     actor,
-                    consumed: [tile.akaize(), tile, tile, tile],
+                    consumed: if hand_holds_aka {
+                        [tile.akaize(), hand_tiles[1], hand_tiles[2], hand_tiles[3]]
+                    } else {
+                        hand_tiles
+                    },
                 }
             } else {
-                let can_akaize = match tile.as_u8() {
-                    tu8!(5m) => akas[0],
-                    tu8!(5p) => akas[1],
-                    tu8!(5s) => akas[2],
-                    _ => false,
-                };
-                let (pai, consumed) = if can_akaize {
-                    (tile.akaize(), [tile.deaka(); 3])
-                } else {
-                    (tile.deaka(), [tile.akaize(), tile.deaka(), tile.deaka()])
-                };
                 Event::Kakan {
                     actor,
-                    pai,
-                    consumed,
+                    pai: if hand_holds_aka {
+                        tile.akaize()
+                    } else {
+                        tile.deaka()
+                    },
+                    consumed: consumed_triple,
                 }
             }
         }
@@ -321,9 +397,14 @@ impl BatchAgent for FastBatchAgent {
         } else if self.pending_planes[index].is_some() {
             self.evaluate_pending()?;
         }
-        let action = self.best_action(state, index);
+        let chosen = self.best_action(state, index);
+        let action = if chosen == usize::MAX {
+            legal_fallback(state)
+        } else {
+            chosen
+        };
         let actor = self.player_ids[index];
-        let event = action_to_event(action, actor, state)?;
+        let event = emit_action(state, action, actor, &self.illegal)?;
         Ok(EventExt::no_meta(event))
     }
 }
@@ -421,14 +502,23 @@ pub fn run_arena(options: &ArenaOptions) -> Result<ArenaReport> {
     let started = Instant::now();
     let challenger_handle = Arc::clone(&challenger_teacher);
     let champion_handle = Arc::clone(&champion_teacher);
+    let illegal = IllegalMoves::default();
+    let challenger_illegal = illegal.clone();
+    let champion_illegal = illegal.clone();
     let results = arena.run_batch(
         move |ids| {
-            Ok(Box::new(FastBatchAgent::new(Arc::clone(&challenger_handle), ids)?)
-                as Box<dyn BatchAgent>)
+            Ok(Box::new(FastBatchAgent::new(
+                Arc::clone(&challenger_handle),
+                ids,
+                challenger_illegal.clone(),
+            )?) as Box<dyn BatchAgent>)
         },
         move |ids| {
-            Ok(Box::new(FastBatchAgent::new(Arc::clone(&champion_handle), ids)?)
-                as Box<dyn BatchAgent>)
+            Ok(Box::new(FastBatchAgent::new(
+                Arc::clone(&champion_handle),
+                ids,
+                champion_illegal.clone(),
+            )?) as Box<dyn BatchAgent>)
         },
         (options.seed, options.key),
         options.sets,
@@ -446,7 +536,7 @@ pub fn run_arena(options: &ArenaOptions) -> Result<ArenaReport> {
         champion_avg_rank: champion_avg,
         wall_seconds: started.elapsed().as_secs_f64(),
         games_per_second: games as f64 / started.elapsed().as_secs_f64().max(1e-9),
-        illegal_moves: 0,
+        illegal_moves: illegal.count(),
     })
 }
 

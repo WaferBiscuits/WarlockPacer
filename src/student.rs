@@ -12,7 +12,10 @@ use riichi::mjai::EventExt;
 use riichi::state::PlayerState;
 
 use crate::mortal_fast::MortalFast;
-use crate::play::{action_to_event, ranks_from_results, ArenaReport, FastBatchAgent};
+use crate::play::{
+    emit_action, legal_fallback, ranks_from_results, slot_is_engine_safe, ArenaReport, FastBatchAgent,
+    IllegalMoves,
+};
 use crate::train::{load_student, merge_mask, slot43_to_slot46, OUR_SLOTS, PLANES, SCALARS, TILES};
 
 struct StudentScene {
@@ -27,12 +30,12 @@ pub struct StudentBatchAgent {
     pending: Vec<Option<StudentScene>>,
     masks: Vec<[f32; OUR_SLOTS]>,
     logits: Vec<[f32; OUR_SLOTS]>,
-    awaiting: bool,
+    illegal: IllegalMoves,
     name: String,
 }
 
 impl StudentBatchAgent {
-    pub fn new(checkpoint: &Path, player_ids: &[u8]) -> Result<Self> {
+    pub fn new(checkpoint: &Path, player_ids: &[u8], illegal: IllegalMoves) -> Result<Self> {
         ensure!(player_ids.iter().all(|&id| matches!(id, 0..=3)));
         let model = load_student(checkpoint)?;
         let size = player_ids.len();
@@ -43,7 +46,7 @@ impl StudentBatchAgent {
             pending: std::iter::repeat_with(|| None).take(size).collect(),
             masks: vec![[0.0f32; OUR_SLOTS]; size],
             logits: vec![[f32::NEG_INFINITY; OUR_SLOTS]; size],
-            awaiting: false,
+            illegal,
             name: "jong4c-student".to_string(),
         })
     }
@@ -79,11 +82,10 @@ impl StudentBatchAgent {
             self.logits[*index].copy_from_slice(&values[row]);
             self.pending[*index] = None;
         }
-        self.awaiting = false;
         Ok(())
     }
 
-    fn best_action(&self, state: &PlayerState, index: usize) -> usize {
+    fn best_action(&self, index: usize) -> usize {
         let mask = self.masks[index];
         let mut best = usize::MAX;
         let mut best_value = f32::NEG_INFINITY;
@@ -97,17 +99,7 @@ impl StudentBatchAgent {
                 best = slot;
             }
         }
-        if best != usize::MAX {
-            return best;
-        }
-        let cans = state.last_cans();
-        if cans.can_agari() {
-            return 40;
-        }
-        if cans.can_discard {
-            return 0;
-        }
-        42
+        best
     }
 }
 
@@ -125,8 +117,9 @@ impl BatchAgent for StudentBatchAgent {
     ) -> Result<()> {
         let (planes, scalars, mask) = state.encode_obs_compact(false);
         let merged = merge_mask(mask.as_slice().unwrap_or(&[]));
+        self.masks[index] = merged;
+        self.logits[index] = [f32::NEG_INFINITY; OUR_SLOTS];
         if !merged.iter().any(|value| *value > 0.0) {
-            self.awaiting = false;
             return Ok(());
         }
         self.pending[index] = Some(StudentScene {
@@ -139,8 +132,6 @@ impl BatchAgent for StudentBatchAgent {
                 .ok_or_else(|| anyhow!("scalar array is not contiguous"))?
                 .to_vec(),
         });
-        self.masks[index] = merged;
-        self.awaiting = true;
         Ok(())
     }
 
@@ -151,12 +142,22 @@ impl BatchAgent for StudentBatchAgent {
         state: &PlayerState,
         _invisible: Option<InvisibleState>,
     ) -> Result<EventExt> {
-        if self.awaiting {
+        if self.pending[index].is_some() {
             self.evaluate()?;
         }
-        let action = self.best_action(state, index);
+        let chosen = self.best_action(index);
+        let slot = if chosen == usize::MAX {
+            legal_fallback(state)
+        } else {
+            let candidate = slot43_to_slot46(chosen);
+            if slot_is_engine_safe(state, candidate) {
+                candidate
+            } else {
+                legal_fallback(state)
+            }
+        };
         let actor = self.player_ids[index];
-        let event = action_to_event(slot43_to_slot46(action), actor, state)?;
+        let event = emit_action(state, slot, actor, &self.illegal)?;
         Ok(EventExt::no_meta(event))
     }
 }
@@ -173,11 +174,23 @@ pub fn run_mixed_arena(
     let arena = riichi::arena::OneVsThree::new(true, None);
     let started = Instant::now();
     let champion_handle = Arc::clone(&champion_teacher);
+    let illegal = IllegalMoves::default();
+    let student_illegal = illegal.clone();
+    let champion_illegal = illegal.clone();
     let results = arena.run_batch(
-        move |ids| Ok(Box::new(StudentBatchAgent::new(&student_path, ids)?) as Box<dyn BatchAgent>),
         move |ids| {
-            Ok(Box::new(FastBatchAgent::new(Arc::clone(&champion_handle), ids)?)
-                as Box<dyn BatchAgent>)
+            Ok(Box::new(StudentBatchAgent::new(
+                &student_path,
+                ids,
+                student_illegal.clone(),
+            )?) as Box<dyn BatchAgent>)
+        },
+        move |ids| {
+            Ok(Box::new(FastBatchAgent::new(
+                Arc::clone(&champion_handle),
+                ids,
+                champion_illegal.clone(),
+            )?) as Box<dyn BatchAgent>)
         },
         (seed, key),
         sets,
@@ -194,6 +207,6 @@ pub fn run_mixed_arena(
         champion_avg_rank: champion_avg,
         wall_seconds: started.elapsed().as_secs_f64(),
         games_per_second: games as f64 / started.elapsed().as_secs_f64().max(1e-9),
-        illegal_moves: 0,
+        illegal_moves: illegal.count(),
     })
 }
