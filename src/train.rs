@@ -674,6 +674,8 @@ pub struct TrainReport {
     pub wall_budget_hit: bool,
     pub ordinal: u32,
     pub label_records: usize,
+    pub shard_tag: String,
+    pub resume_ordinal_reset: bool,
 }
 
 impl TrainReport {
@@ -706,6 +708,8 @@ impl TrainReport {
                 "  \"checkpoint\": \"{}\",\n",
                 "  \"reached_end\": {},\n",
                 "  \"wall_budget_hit\": {}\n",
+                "  \"shard_tag\": \"{}\",\n",
+                "  \"resume_ordinal_reset\": {}\n",
                 "}}"
             ),
             self.steps,
@@ -732,7 +736,9 @@ impl TrainReport {
             self.label_records,
             self.checkpoint,
             self.reached_end,
-            self.wall_budget_hit
+            self.wall_budget_hit,
+            self.shard_tag,
+            self.resume_ordinal_reset
         )
     }
 }
@@ -783,6 +789,8 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
     let vars: Vec<Var> = model.all_vars().into_iter().cloned().collect();
     let mut optimizer = AdamW::new(0.9, 0.95, 1e-8, 0.01);
     let mut start_step = 0usize;
+    let shard_tag = shard_identity(&options.shard);
+    let mut resume_ordinal_reset = false;
     let mut stream = SampleStream::open(&options.shard, options.labels.clone())?;
     let label_records = stream.records().unwrap_or(0);
 
@@ -805,7 +813,11 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
             var.set(tensor)?;
         }
         start_step = meta.step;
-        stream.skip_to_ordinal(meta.ordinal)?;
+        if decode_text(&weights, SHARD_TENSOR).as_deref() == Some(shard_tag.as_str()) {
+            stream.skip_to_ordinal(meta.ordinal)?;
+        } else {
+            resume_ordinal_reset = true;
+        }
     }
 
     std::fs::create_dir_all(&options.out_dir)
@@ -839,6 +851,8 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
         wall_budget_hit: false,
         ordinal: 0,
         label_records,
+        shard_tag: shard_tag.clone(),
+        resume_ordinal_reset,
     };
     let started = Instant::now();
     let mut loss_sum = 0.0f64;
@@ -918,13 +932,27 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
 
         if step_index % 50 == 49 {
             let path = options.out_dir.join("ckpt.safetensors");
-            save_checkpoint(&path, &vars, start_step + step_index + 1, stream.ordinal(), &shape)?;
+            save_checkpoint(
+                &path,
+                &vars,
+                start_step + step_index + 1,
+                stream.ordinal(),
+                &shape,
+                &shard_tag,
+            )?;
             checkpoint_path = path.display().to_string();
         }
     }
 
     let path = options.out_dir.join("ckpt.safetensors");
-    save_checkpoint(&path, &vars, start_step + report.steps, stream.ordinal(), &shape)?;
+    save_checkpoint(
+        &path,
+        &vars,
+        start_step + report.steps,
+        stream.ordinal(),
+        &shape,
+        &shard_tag,
+    )?;
     checkpoint_path = path.display().to_string();
 
     report.checkpoint = checkpoint_path;
@@ -1140,17 +1168,18 @@ struct CheckpointMeta {
 }
 
 const SHAPE_TENSOR: &str = "shape_name";
+const SHARD_TENSOR: &str = "shard_tag";
 
-fn encode_shape_name(shape: &ModelShape) -> Tensor {
+fn encode_text(value: &str) -> Tensor {
     let mut codes = vec![0.0f32; 16];
-    for (index, byte) in shape.name.bytes().enumerate().take(16) {
+    for (index, byte) in value.bytes().enumerate().take(16) {
         codes[index] = f32::from(byte);
     }
-    Tensor::from_vec(codes, 16, &Device::Cpu).expect("shape tensor")
+    Tensor::from_vec(codes, 16, &Device::Cpu).expect("text tensor")
 }
 
-fn decode_shape_name(tensors: &HashMap<String, Tensor>) -> Option<String> {
-    let tensor = tensors.get(SHAPE_TENSOR)?;
+fn decode_text(tensors: &HashMap<String, Tensor>, key: &str) -> Option<String> {
+    let tensor = tensors.get(key)?;
     let codes = tensor.to_vec1::<f32>().ok()?;
     let bytes: Vec<u8> = codes
         .iter()
@@ -1160,14 +1189,30 @@ fn decode_shape_name(tensors: &HashMap<String, Tensor>) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+fn encode_shape_name(shape: &ModelShape) -> Tensor {
+    encode_text(shape.name)
+}
+
+fn decode_shape_name(tensors: &HashMap<String, Tensor>) -> Option<String> {
+    decode_text(tensors, SHAPE_TENSOR)
+}
+
+fn shard_identity(path: &Path) -> String {
+    match crate::sha256::sha256_file(path) {
+        Ok((_, hex)) => hex.chars().take(16).collect(),
+        Err(_) => "unreadable-shard".to_string(),
+    }
+}
+
 fn save_checkpoint(
     path: &Path,
     vars: &[Var],
     step: usize,
     ordinal: u32,
     shape: &ModelShape,
+    shard_tag: &str,
 ) -> Result<()> {
-    let mut tensors: HashMap<String, Tensor> = HashMap::with_capacity(vars.len() + 8);
+    let mut tensors: HashMap<String, Tensor> = HashMap::with_capacity(vars.len() + 9);
     for (index, var) in vars.iter().enumerate() {
         tensors.insert(format!("w{index}"), var.as_tensor().clone());
     }
@@ -1180,6 +1225,7 @@ fn save_checkpoint(
         Tensor::from_vec(vec![ordinal as f32], 1, &Device::Cpu)?,
     );
     tensors.insert(SHAPE_TENSOR.to_string(), encode_shape_name(shape));
+    tensors.insert(SHARD_TENSOR.to_string(), encode_text(shard_tag));
     let tmp = path.with_extension("tmp");
     candle_core::safetensors::save(&tensors, &tmp)?;
     std::fs::rename(&tmp, path)?;
@@ -1190,6 +1236,7 @@ fn save_checkpoint(
         "ordinal": ordinal,
         "written_unix": SystemTime::now().duration_since(UNIX_EPOCH).map(|v| v.as_secs()).unwrap_or(0),
         "model": shape.name,
+        "shard": shard_tag,
         "planes": PLANES,
         "scalars": SCALARS,
         "slots": OUR_SLOTS,
