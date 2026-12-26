@@ -14,7 +14,7 @@ use riichi::state::PlayerState;
 use crate::mortal_fast::MortalFast;
 use crate::play::{
     emit_action, legal_fallback, ranks_from_results, slot_is_engine_safe, ArenaReport, FastBatchAgent,
-    IllegalMoves,
+    IllegalMoves, ProgressHeartbeat,
 };
 use crate::train::{load_student, merge_mask, slot43_to_slot46, OUR_SLOTS, PLANES, SCALARS, TILES};
 
@@ -177,6 +177,7 @@ pub fn run_mixed_arena(
     let illegal = IllegalMoves::default();
     let student_illegal = illegal.clone();
     let champion_illegal = illegal.clone();
+    let installed = ProgressHeartbeat::start("arena-student");
     let results = arena.run_batch(
         move |ids| {
             Ok(Box::new(StudentBatchAgent::new(
@@ -196,6 +197,7 @@ pub fn run_mixed_arena(
         sets,
     )?;
     let (counts, challenger_avg, champion_avg) = ranks_from_results(&results);
+    drop(installed);
     let games = results.len() as u64;
     Ok(ArenaReport {
         challenger: "jong4c-student".to_string(),

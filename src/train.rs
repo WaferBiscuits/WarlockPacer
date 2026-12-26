@@ -931,6 +931,18 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
         report.ordinal = stream.ordinal();
 
         if step_index % 50 == 49 {
+            let elapsed = started.elapsed().as_secs_f64().max(1e-9);
+            eprintln!(
+                "progress step={} ordinal={} loss={:.4} ce={:.4} kl={:.4} teacher_rows={} states_per_second={:.1} elapsed={:.0}s",
+                start_step + step_index + 1,
+                stream.ordinal(),
+                value,
+                ce_value,
+                kl_value,
+                teacher_rows,
+                report.states as f64 / elapsed,
+                elapsed
+            );
             let path = options.out_dir.join("ckpt.safetensors");
             save_checkpoint(
                 &path,

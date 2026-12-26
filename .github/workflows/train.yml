@@ -148,10 +148,7 @@ jobs:
               "$RUNNER_TEMP/shard.parquet" \
               out/train \
               "$BATCH" "$STEPS" "$LR" "$labels" "$DISTILL" "$resume" "$(( inner / 60 ))" "$SHAPE" "$TEMPERATURE" \
-            > out/train_report.json 2> out/train_time.txt || {
-              tail -n 200 out/train_time.txt >&2
-              exit 1
-            }
+            > out/train_report.json 2> >(tee -a out/train_time.txt >&2) || exit 1
           cat out/train_report.json
           ls -l out/train >> out/disk.txt
       - name: Publish checkpoint

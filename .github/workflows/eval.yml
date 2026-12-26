@@ -124,17 +124,11 @@ jobs:
           if [ "$MODE" = "student" ]; then
             RAYON_NUM_THREADS=4 timeout --signal=TERM --kill-after=60 "5400s" \
               "$BIN" arena-student "$CHALLENGER_PATH" "$CHAMPION_PATH" "$SETS" "$SEED" "$KEY" \
-              > out/arena_report.json 2> out/arena_time.txt || {
-                tail -n 200 out/arena_time.txt >&2
-                exit 1
-              }
+              > out/arena_report.json 2> >(tee -a out/arena_time.txt >&2) || exit 1
           else
             RAYON_NUM_THREADS=4 timeout --signal=TERM --kill-after=60 "5400s" \
               "$BIN" arena "$CHALLENGER_PATH" "$CHAMPION_PATH" "$SETS" "$SEED" "$KEY" \
-              > out/arena_report.json 2> out/arena_time.txt || {
-                tail -n 200 out/arena_time.txt >&2
-                exit 1
-              }
+              > out/arena_report.json 2> >(tee -a out/arena_time.txt >&2) || exit 1
           fi
           cat out/arena_report.json
       - name: Summary

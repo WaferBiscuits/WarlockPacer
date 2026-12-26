@@ -418,6 +418,7 @@ pub fn run_label(
 
     let stats = LabelStats::new();
     let wall = Instant::now();
+    let mut last_progress = Instant::now();
     let mut stop = false;
 
     for batch in reader {
@@ -428,6 +429,18 @@ pub fn run_label(
             break;
         }
         let batch = batch.context("read batch")?;
+        if last_progress.elapsed().as_secs() >= 30 {
+            last_progress = Instant::now();
+            let elapsed = wall.elapsed().as_secs_f64().max(1e-9);
+            eprintln!(
+                "progress hanchan={} decisions={} written={} states_per_second={:.1} elapsed={:.0}s",
+                report.hanchan,
+                report.decisions,
+                report.written,
+                report.written as f64 / elapsed,
+                elapsed
+            );
+        }
         let kyoku = batch.column(column(&batch, "kyoku_first")?).as_ref();
         let events_column = batch.column(column(&batch, "events")?).as_ref();
 

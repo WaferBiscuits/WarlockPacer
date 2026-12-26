@@ -11,7 +11,7 @@ use riichi::mjai::{Event, EventExt};
 use riichi::state::PlayerState;
 use riichi::{must_tile, tu8};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::mortal_fast::MortalFast;
 
@@ -20,7 +20,6 @@ const SEAT_SPLITS: usize = 4;
 
 #[derive(Clone, Default)]
 pub struct IllegalMoves(Arc<AtomicU64>);
-
 impl IllegalMoves {
     pub fn record(&self) {
         self.0.fetch_add(1, Ordering::Relaxed);
@@ -69,8 +68,7 @@ pub fn slot_is_engine_safe(state: &PlayerState, slot: usize) -> bool {
     slot_is_legal(state, discards.as_ref(), slot)
 }
 
-pub fn legal_fallback(state: &PlayerState) -> usize {
-    if slot_is_engine_safe(state, 43) {
+pub fn legal_fallback(state: &PlayerState) -> usize {    if slot_is_engine_safe(state, 43) {
         return 43;
     }
     if state.last_cans().can_discard {
@@ -83,6 +81,47 @@ pub fn legal_fallback(state: &PlayerState) -> usize {
         return 44;
     }
     45
+}
+
+pub struct ProgressHeartbeat {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProgressHeartbeat {
+    pub fn start(label: &str) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let label = label.to_string();
+        let handle = std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut waited = 0u64;
+            while !flag.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                waited += 1;
+                if waited % 30 == 0 {
+                    eprintln!(
+                        "progress {} elapsed={:.0}s",
+                        label,
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for ProgressHeartbeat {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 pub fn emit_action(
@@ -409,8 +448,7 @@ impl BatchAgent for FastBatchAgent {
     }
 }
 
-pub struct ArenaReport {
-    pub challenger: String,
+pub struct ArenaReport {    pub challenger: String,
     pub champion: String,
     pub sets: u64,
     pub games: u64,
@@ -505,6 +543,7 @@ pub fn run_arena(options: &ArenaOptions) -> Result<ArenaReport> {
     let illegal = IllegalMoves::default();
     let challenger_illegal = illegal.clone();
     let champion_illegal = illegal.clone();
+    let installed = ProgressHeartbeat::start("arena");
     let results = arena.run_batch(
         move |ids| {
             Ok(Box::new(FastBatchAgent::new(
@@ -525,6 +564,7 @@ pub fn run_arena(options: &ArenaOptions) -> Result<ArenaReport> {
     )?;
 
     let (counts, challenger_avg, champion_avg) = ranks_from_results(&results);
+    drop(installed);
     let games = results.len() as u64;
     Ok(ArenaReport {
         challenger: challenger_name,
