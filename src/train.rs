@@ -707,7 +707,7 @@ impl TrainReport {
                 "  \"label_records\": {},\n",
                 "  \"checkpoint\": \"{}\",\n",
                 "  \"reached_end\": {},\n",
-                "  \"wall_budget_hit\": {}\n",
+                "  \"wall_budget_hit\": {},\n",
                 "  \"shard_tag\": \"{}\",\n",
                 "  \"resume_ordinal_reset\": {}\n",
                 "}}"
