@@ -634,6 +634,27 @@ impl Schedule {
     }
 }
 
+pub struct SegmentAnneal {
+    steps: u32,
+    peak: f64,
+    minimum_ratio: f64,
+}
+
+impl SegmentAnneal {
+    fn new(steps: u32, peak: f64) -> Self {
+        Self {
+            steps: steps.max(1),
+            peak,
+            minimum_ratio: 0.05,
+        }
+    }
+
+    fn lr(&self, step: u32) -> f64 {
+        let progress = (f64::from(step) / f64::from(self.steps)).min(1.0);
+        self.peak * (1.0 - progress * (1.0 - self.minimum_ratio))
+    }
+}
+
 pub struct TrainOptions {
     pub shard: PathBuf,
     pub labels: Vec<PathBuf>,
@@ -646,6 +667,7 @@ pub struct TrainOptions {
     pub resume: Option<PathBuf>,
     pub wall_seconds: u64,
     pub shape: String,
+    pub anneal_steps: u32,
 }
 
 pub struct TrainReport {
@@ -824,6 +846,8 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
         .with_context(|| format!("create {}", options.out_dir.display()))?;
     let total_steps = (start_step + options.steps) as u32;
     let schedule = Schedule::new(total_steps, options.learning_rate);
+    let anneal = (options.anneal_steps > 0)
+        .then(|| SegmentAnneal::new(options.anneal_steps, options.learning_rate));
     let mut batch = Batch::default();
     let mut report = TrainReport {
         steps: 0,
@@ -914,7 +938,10 @@ pub fn run_train(options: &TrainOptions) -> Result<TrainReport> {
         last_ce = ce_value;
         last_kl = kl_value;
 
-        let lr = schedule.lr(global_step);
+        let lr = match &anneal {
+            Some(anneal) => anneal.lr(step_index as u32),
+            None => schedule.lr(global_step),
+        };
         let gradient_store = loss.backward()?;
         optimizer.update(&vars, &gradient_store, lr)?;
         drop(gradient_store);

@@ -225,6 +225,7 @@ fn run() -> Result<(), String> {
             let wall_minutes = args.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
             let shape = args.next().unwrap_or_else(|| "s-2m".to_string());
             let temperature = args.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.0);
+            let anneal_steps = args.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
             let options = train::TrainOptions {
                 shard: std::path::PathBuf::from(&shard),
                 labels,
@@ -237,6 +238,7 @@ fn run() -> Result<(), String> {
                 resume,
                 wall_seconds: wall_minutes.saturating_mul(60),
                 shape,
+                anneal_steps,
             };
             let report = train::run_train(&options).map_err(|e| format!("train failed: {:#}", e))?;
             println!("{}", report.to_json());
@@ -432,7 +434,7 @@ fn usage_arena() -> String {
 }
 
 fn usage_train() -> String {
-    "usage: train <shard.parquet> <out_dir> [batch] [steps] [lr] [labels|-] [distill] [resume|-] [wall_minutes] [shape] [temperature]".to_string()
+    "usage: train <shard.parquet> <out_dir> [batch] [steps] [lr] [labels|-] [distill] [resume|-] [wall_minutes] [shape] [temperature] [anneal_steps]".to_string()
 }
 
 fn main() -> ExitCode {
